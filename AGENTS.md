@@ -3,7 +3,7 @@
 > 本工作区的工程约定。**任何 agent 在动代码前必须读完。**
 > 与用户当次明示冲突时，以用户为准，事后回写本文档。
 >
-> 最后更新：2026-11-27 ｜ 对应应用版本：v0.5.6（采集提速 + 数字动画 + 圆角与音乐窗）
+> 最后更新：2026-11-29 ｜ 对应应用版本：v0.5.7（智能客服 + 自动回复提速）
 
 **关于定位方式**：本文档一律用**函数名 / 选择器**指位置，不写行号。`main.js` 曾在六小时内从 635 行涨到 1096 行，行号第二天就会失效。
 
@@ -53,14 +53,17 @@
 7. 拦截前必须校验两件事：货值是否高于「拦截费 + 退回运费」，包裹是否仍在派件前。
 8. 复制前必须按 `goods_id` 校正列表下标，复制后必须比对返回的 `source.goods_id`。列表在下标之间可能已移位。
 
-### 1.2.1 测试纪律（2026-11-19 立）
+### 1.2.1 测试纪律（2026-11-19 立，2026-11-28 改测试号）
 
-**所有会产生远端副作用的测试，只用测试号 阿泽高端made（mall_mwnplj3dewn）。**
+**测试号：阿泽made（mall_mwktfxzb0zh）—— 2026-11-28 用户指定。**
 
-- 布丁2 与 阿泽made 是真实店铺，**不得**在其上做任何发布/克隆/提交实验。
-- 踩过的代价：当晚反复测试都在真实店铺上跑，其中一条 dryRun 在 布丁2 生成了草稿（已删）。
-- 每次测试后**必须**清空测试号的草稿（draftsList → draftsDelete({ids})，注意参数是 ids 数组）。
-- 测试前先查三个店的草稿数与在售数，作为基线；测完复核，确认真实店铺没有变化。
+- 原测试号 **阿泽高端made 已退店结算，聊天功能被平台关闭**（页面提示「聊天未开启 · 店铺处于退店结算最后阶段」），不能再用于聊天或写操作测试。
+- **阿泽made 仍是真实店铺**：只读侦察（打开页面、读 DOM/store、不点会话、不发消息）可以直接做；**发布、提交、自动发送等有远端副作用的操作，仍要用户当次明确同意**，并尽量放在测试时段。
+- **测试发送目标必须由用户明确给出 uid/昵称，禁止按列表顺序、最后一条消息或“看起来像测试”推断。** 2026-11-28 曾把真实客户 `小***.`（uid 2847699582607）当测试号发出一条测试消息，并把 `d****美` 的 1 条未读标已读；此后停止一切测试发送。`autoSend` 硬锁 `false`，界面发送按钮禁用。
+- **任何 UI/功能测试结束后必须复核 `app/userdata/kb/config.json` 的 `autoReply` 为 `false`。** 2026-11-28 17:59 曾因开关处于 `true`，对阿泽made 的真实买家 uid `2196032188346` 的「你好」匹配到欢迎语并尝试自动发送；因 `uid-mismatch` 未发出，但这是不应发生的尝试。没有用户当次明确同意，不得把 `autoReply` 留在 `true`。**例外：2026-11-28 18:15 用户明确说「这是我的测试号」并开启自动回复测试 阿泽made 的 `常*仓`（uid 2196032188346），属于当次同意；测试结束或用户要求时关回 `false`。**
+- 布丁 是真实店铺，**不得**做任何发布/克隆/提交实验。
+- 每次测试后**必须**复核真实店铺无变化；测试号产生的草稿要清空。
+- 踩过的代价：曾在真实店铺上反复测试，其中一条 dryRun 在 布丁2 生成了草稿（已删）。
 
 **店铺处罚状态会导致所有写操作失败**，错误码 **600011 店铺处于二级惩罚，不可编辑**。
 遇到它不要怀疑代码，先确认目标店是否被处罚。实测：同一套代码在 阿泽made 报 600011，
@@ -84,7 +87,8 @@
 | 路径 | 职责 | 可改性 |
 | --- | --- | --- |
 | `app/main.js` | 窗口、店铺视图池、剩余 IPC、改价抓包（CDP）、跨店上架编排、session flush | 需用户明示，**只做增量**，不动既有 IPC 签名 |
-| `app/ipc/` | 按域拆出的 IPC 注册。每个文件导出 `register(ctx)`，**不 require electron**，依赖由 `main.js` 在 `app.whenReady` 前显式注入。已拆：`risk` / `aftersale`（含 appeal）/ `finance-extra`（退货清单·费用·成本）/ `size` / `inspect`（含主图水印）/ `collect`（采集会话·网页与 App 采集·图片落地） | 可改；**新增 IPC 一律写到这里的对应域，不要往 main.js 堆** |
+| `app/ipc/` | 按域拆出的 IPC 注册。每个文件导出 `register(ctx)`，**不 require electron**，依赖由 `main.js` 在 `app.whenReady` 前显式注入。已拆：`risk` / `aftersale`（含 appeal）/ `finance-extra`（退货清单·费用·成本）/ `size` / `inspect`（含主图水印）/ `collect`（采集会话·网页与 App 采集·图片落地）/ `chat`（智能客服实时读取与发送）/ `kb`（话术库） | 可改；**新增 IPC 一律写到这里的对应域，不要往 main.js 堆** |
+| `app/lib/kb-match.js` `kb-seed.js` `kb-store.js` | 智能客服话术匹配（归一化 + 排除词）、内置 10 条鞋服话术、`userdata/kb` 存储与配置（`autoReply` 默认 false） | 可改 |
 | `app/preload.js` | `contextBridge` 暴露 `window.pdd` | 需用户明示，新增只加不改 |
 | `app/lib/ops.js` | 注入拼多多页面执行的业务 JS（**已实测跑通**） | **禁止重构** |
 | `app/lib/pool.js` | 采集箱本地存储（增删查）；**读取时对 gallery 去重** | 可改 |
@@ -243,6 +247,17 @@
 | 登录二维码必须整数缩放 | 实测（2026-11-26） | 店铺视图固定 0.7 时，登录页二维码（120×120 CSS，canvas 背面 226×226）被缩到约 159 设备像素并做双线性重采样，模块边缘发灰，手机扫不出。登录页改 `LOGIN_ZOOM = 1` 后，显示 227 设备像素 ≈ 背面 226，1:1 不重采样；再注入 `canvas{image-rendering:crisp-edges}` 保边。试过 2.0：二维码更大，但登录页设计宽 1128 被压进 608 视口，横向滚动，弃用。账号登录不受影响 |
 | 订单采集改为就绪轮询 | 实测（2026-11-27） | 原来每店固定 `sleep(8000)` 等订单页；改成轮询 `__mms.fetch.sync` 就绪（250ms 间隔，最多 9s）。3 店 336 单整轮 24s；旧逻辑光固定等待就要 24s，还没算分页与售后。**不要改回固定 sleep** |
 | 售后刷新要走独立快路径 | 实测（2026-11-27） | `finance:returns` 只是读 `orders-latest.json`，所以旧「刷新」按钮重读本地文件、点了没反应；数据更新一直绑在「商品贡献」上。新增 `returns:refresh`：复用订单快照 + 只重拉售后单（`fetchAfterSalesForStore`），3 店 259 单 12.5s。订单全量仍走 `finance:orders` |
+| 聊天页是独立 Vue 应用，不走 `__mms` | 实测（2026-11-28，阿泽made） | `mms.pinduoduo.com/chat-merchant/index.html` 里 `window.__mms` 为 null；`#app.__vue__.$store` 有 `socket`/`IMSDK`/`chatList`/`mobileStatus`，确认消息走 WebSocket/IMSDK。`chatList` 字段：`userInfo{uid,...}`、`messageList`、`unRead`、`message`；store action 有 `IMSDKSendMsg`/`IMSDKEnterConversation`/`IMSDKSetMarkRead`（参数未确认）。侧栏会话 DOM：`.chat-list-box > .chat-list > .chat-item-box`（`un-watch`/`already-unreply`），子节点 `.chat-portrait/.chat-detail/.chat-nickname/.bottom-message/.chat-time` |
+| 网页端没有聊天面板，但 **store 级注入可用** | 实测（2026-11-28，阿泽made） | `chat-merchant` **没有聊天路由/输入框**；但 `#app.__vue__.$store.state.chatList` 有 14 条真实会话，`IMSDK.sendMsg` 是页面自己的发送实现（要求 `type` + `convId`/`conv_id`，请求自带 `anti_content: riskControlCrawler.messagePack()`）。正常聊天 UI 走 `c.default.sendMsg({content,uid,type:0})`；服务会话走 `dispatch('IMSDKSendMsg',{convId:currentUserInfo.conv_id,type:0,...})`；`IMSDKSendMsgWithConv({sendBody,targetUser})` 可直接调用。**已实现只读监听**：隐藏窗读 store，阿泽made 14 会话、基线 0 重放；**发送待一条受控测试**。工作台 3.7.6.8 无 CDP/UIA，不再是首选。**用户明确：手机端在线不影响电脑接待**，不要再用「手机端在线」解释面板缺失 |
+| mms 聊天页可嵌入应用 | 实测（2026-11-28，阿泽made） | 用 `WebContentsView` + 当前店铺 partition 加载 `https://mms.pinduoduo.com/chat-merchant/index.html`，`isLogin=true`、14 会话；智能客服页签默认网页视图，可切列表视图。网页本身没有聊天输入面板，中间提示「开启Win工作台」。原生工作台窗口 `SetParent` 提权后仍未成功，不再走那条路 |
+| mms 网页聊天面板可发送 | 实测（2026-11-28，阿泽made） | 点开会话后页面有 `textarea#replyTextarea` + `.send-btn`；先点 `[data-random="<uid>-0-reply"] .chat-item-box`，校验 `currentUserInfo.userInfo.uid`，填 `#replyTextarea`，点 `.send-btn`。实测发给 `小***.`（uid 2847699582607）成功，`msg_id=1795850911342`，`from.role='mall_cs'`。**store 直调 `IMSDKSendMsgWithConv` 未成功**，自动发送要走 UI 路径。点开会话会标已读，必须只点目标会话 |
+| 聊天发送按钮只认 trusted 事件 | 实测（2026-11-28） | chat 页发送处理器是 `t && t.isTrusted !== undefined && !t.isTrusted \|\| (真正发送)`。页面内 `btn.click()` 是 **untrusted=false**，会被静默吞掉：输入框留着文字、消息不发出，`lastMessage` 不变（日志报 `unknown` / `send-not-accepted`）。必须用 `webContents.sendInputEvent` 的 `mouseMove/mouseDown/mouseUp`，坐标 = `getBoundingClientRect` 中心 × `getZoomFactor()`（实测 0.8 时点「全部会话」命中，事件 `isTrusted=true`）。用空白文本验证：会弹「不能发送空白信息」且不产生消息。**视图未挂到窗口时 `innerWidth=0`，坐标点击无效（`send-button-offscreen`），兜底走页面 `middlePanel` 的发送方法（无 event 参数，绕过 isTrusted 判断）** |
+| 自动回复发送通道 | 实测（2026-11-28，阿泽made） | 自动回复已实际发出：`chat-log.ndjson` 出现 `action:'sent'`（18:27:45、18:30:07，`inboundMsgId` 分别 1795859962849 / 1795860918173），`from.role='mall_cs'`。可见时走 trusted click；后台 `viewport=0` 时走 Vue 兜底。两条路径都用空白文本验证过不会误发 |
+| 自动回复重启重放 | 实测 + 修复（2026-11-28） | 进程重启后内存 `seen` 为空；`chatList` 的会话数先到、每个会话的 `messageList` 可能稍后才补齐，只按「会话数>0」建基线会把历史消息当新消息。实测 28 分钟前的「你好」被重新自动回复。修复：① `baseline && prevChats===0 && chats>0` 时重建基线，把当前所有消息记入 `seen`；② 启动时从 `chat-log.ndjson` 最近 2000 行恢复 `seen`（`mallId\|uid\|inboundMsgId/msgId`），已观察/已发/失败过的入站不再重放。修复后重启 20 秒内无旧消息重放 |
+| 自动回复开关 | 实现（2026-11-28） | `app/userdata/kb/config.json` 的 `autoReply` 默认 `false`；界面「自动回复」勾选 + 二次确认。只对新买家文本、匹配话术后发送；**延迟 1–3 秒、同会话 15 秒冷却、每小时最多 80 条**（2026-11-28 提速，原 3–15 秒 / 60 秒 / 20 条）；停发词（人工/投诉/退款等）跳过；关闭开关会取消未发队列。发送走 `#replyTextarea` + trusted click（后台走 Vue 兜底）。**2026-11-28 用户明确开启后已实际发送；没有用户当次同意不要打开** |
+| 切店不再重复开 chat 页 | 实测（2026-11-28） | 旧实现「可见网页 + 隐藏监听窗」同店各开一个 `chat-merchant`，两个 IM 连接互踢，弹出「账户在别处登录」。现在 `main.js` 的 `chatViews` 每店缓存一个 `WebContentsView`，可见页与实时读取共用同一个 `webContents`；`chat:start` 按 `mallId` 切监控并带 `startSeq` 防旧启动回写。实测 布丁↔阿泽made 连续 3 轮 + 300ms 连点，`chat-merchant` target 恒为 2 个，无「别处登录」，最终状态与 activeId 一致 |
+| 智能客服实时读取自动启动 | 实测（2026-11-28） | 进入「智能客服」页签自动 `chatStart`，每 2.5 秒读会话；不再有开始/停止按钮。切店走左侧店铺列表，`restartChatForMall` 停旧 monitor、重建网页视图、按新店重连（布丁 18 会话 → 阿泽made 14 会话）。商品列表进入页自动 `listGoods`，右上角读取按钮已移除 |
+| 大屏发糊 = 非整数缩放 | 实测（2026-11-28） | 系统 150% × 页面 0.7 = 1.05，非整数比例触发子像素重采样。`effectiveMallZoom()`：高 DPI（scaleFactor≥1.25）或物理宽≥2560 自动用 1.0；设置里可手动 70–100%。登录页仍强制 1.0 |
 
 ---
 
@@ -415,8 +430,8 @@ TriageRow {
 ## 8. 现存缺陷（截至本次核实）
 
 **已修**：
-- `openCopyDialog()` 会重置 `#copyPublish`；`#copyOk` 完成后 `onclick` 改为 `close`
-- `#copyFactor` 加了 `input/change/keyup` 监听，改倍数时价格预览实时更新
+- 切店「账户在别处登录」：每店只缓存一个 `chat-merchant` 的 `WebContentsView`，可见网页与实时读取共用同一 `webContents`；视图 key 带店铺 id，`startSeq` 防过期启动回写。实测 3 轮切换与 300ms 连点均无弹窗、target 数恒为店铺数（§3）。
+- `openCopyDialog()` 会重置 `#copyPublish`；`#copyOk` 完成后 `onclick` 改为 `close`- `#copyFactor` 加了 `input/change/keyup` 监听，改倍数时价格预览实时更新
 - `copyGoods` / `collectGoods` 改为**按 `goods_id` 精确认商品**（`goodsId` 参数），不再依赖列表下标；找不到就明确报错
 - 两个批量前置缺陷已清除，批量队列已启用
 - `refreshStatus()` 改为并发检测 + 状态缓存：单店 IPC 异常不再中断整轮；`refreshMalls` 重绘时灯不再闪回灰色；页面导航/加载期间不会把健康店铺误报成红色离线
@@ -471,6 +486,7 @@ TriageRow {
 ## 9. 文档维护
 
 - 未确认项一旦验证，从 §4 移到 §3，并附证据文件路径。
+- **每次对外发布前必须更新根目录 `CHANGELOG.md`**：按「改进 / 修复 / 已知限制」分组；未发布内容放「未发布」节，发布时改成版本号。设置页底部保留内测反馈提醒。
 - 代码改动触及 §1 / §5 / §6 时，**同一次改动内更新本文档**。
 - 本文档只写**约束与事实**，不写计划、路线图、待办。计划放 `C:\Users\56587\.workbuddy\plans\`。
 - 新增约束时写清楚「为什么」，否则下一个人会当成教条绕过它。

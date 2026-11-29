@@ -25,10 +25,15 @@ const state = {
   activeId: null,
   visible: true,
   tab: 'goods',
+  chatWebMode: true,
+  chatTab: 'workbench',
   // 视图当前停在哪个 URL。店铺后台与打单中心共用一个 WebContentsView，
   // 靠这个值判断切页签时要不要重新导航。
   viewUrl: null,
   goods: [],
+  goodsMallId: null,
+  goodsLoadedAt: 0,
+  goodsBusy: false,
   pool: [],
   poolSel: new Set(),
   last: null,
@@ -201,6 +206,8 @@ function syncBounds() {
     // 采集页的浏览器默认收起；只有点了「买家账号登录」才显示
     const cv = $('#collectView');
     if (cv && cv.style.display !== 'none') el = cv;
+  } else if (state.tab === 'chat' && state.chatTab === 'workbench' && state.chatWebMode) {
+    el = $('#chatWebSlot');
   }
   if (!el) {
     window.pdd.toggleView(false);
@@ -252,6 +259,11 @@ function setTab(name) {
   } else if (prev === 'collect') {
     window.pdd.collectorShow(false).catch(() => {});
   }
+  if (name === 'chat') {
+    setChatTab(state.chatTab || 'workbench');
+  } else if (prev === 'chat') {
+    window.pdd.chatShow(false).catch(() => {});
+  }
   scheduleSync();
   if (name === 'collect') setTimeout(scheduleSync, 300);
   // 离开售后页时把「再显示」的展开状态收回第一页：
@@ -261,6 +273,13 @@ function setTab(name) {
     if (state.returns) renderReturns(state.returns);
   }
   if (name === 'finance') setTimeout(maybeAutoCollectFinance, 800);
+  if (name === 'goods') loadGoods();
+  if (name === 'chat') {
+    refreshChatStatus();
+    loadChatLog();
+    loadKb();
+    ensureChatSync();
+  }
   if (name === 'returns') setTimeout(() => {
     // 切页签时把滚动位置归零，否则表头会停在视野外
     const fb = document.querySelector('#pane-returns .fin-body');
@@ -461,6 +480,10 @@ async function refreshMalls(selectId) {
         state.activeId = m.id;
         await refreshMalls(m.id);
         refreshStatus();
+        if (state.tab === 'goods') loadGoods();
+        if (state.tab === 'chat' || (chatState.status && chatState.status.running)) {
+          restartChatForMall();
+        }
       });
       ul.appendChild(li);
       paintMallStatus(m.id);
@@ -608,31 +631,41 @@ function renderGoods(items) {
   }
 }
 
-$('#btnList').addEventListener('click', async () => {
-  const btn = $('#btnList');
-  btn.disabled = true;
-  btn.textContent = '读取中 ...';
+async function loadGoods() {
+  if (state.goodsBusy) return;
+  if (!state.activeId) {
+    if ($('#goodsNote')) $('#goodsNote').textContent = '先添加店铺';
+    return;
+  }
+  if (state.goodsMallId === state.activeId && Date.now() - state.goodsLoadedAt < 5000) return;
+  state.goodsBusy = true;
+  const note = $('#goodsNote');
+  if (note) note.textContent = '正在读取本店在售商品…';
   logInfo('正在读取本店在售商品 ...');
   try {
     const r = await window.pdd.listGoods();
     if (r && r.ok) {
       logOk('读到 ' + r.count + ' 个在售商品');
       renderGoods(r.items);
-      setTab('goods');
-      if ($('#goodsNote')) {
-        $('#goodsNote').textContent = r.count + ' 个在售' +
+      state.goodsMallId = state.activeId;
+      state.goodsLoadedAt = Date.now();
+      if (note) {
+        note.textContent = r.count + ' 个在售' +
           (r.total && r.total > r.count ? '（共 ' + r.total + '，仅取前 ' + r.count + '）' : '');
       }
       logInfo('点某一行的「采集」把商品存进采集箱；「复制」是同店复制，会产生重复链接');
     } else {
+      if (note) note.textContent = '读取失败';
       logErr('读取失败：' + JSON.stringify(r && (r.error || r)));
     }
     setResult(r);
+  } catch (e) {
+    if (note) note.textContent = '读取失败';
+    logErr('读取异常：' + (e && e.message ? e.message : e));
   } finally {
-    btn.disabled = false;
-    btn.textContent = '读取本店在售商品';
+    state.goodsBusy = false;
   }
-});
+}
 
 // ------------------------------------------------------------------ 采集箱
 async function collectOne(g) {
@@ -3707,6 +3740,27 @@ async function initSettings() {
         if (api.settingsSet) api.settingsSet({ motion: motion.checked ? 'on' : 'reduced' });
       });
     }
+
+    // 店铺后台缩放（大屏清晰度）
+    const mz = $('#setMallZoom');
+    if (mz && api.mallZoomState) {
+      try {
+        const zs = await api.mallZoomState();
+        mz.value = String((zs && zs.configured) || 0);
+      } catch (_) { /* ignore */ }
+      mz.addEventListener('change', async () => {
+        try {
+          const r = await api.setMallZoom(Number(mz.value));
+          if (r && r.ok) {
+            logInfo('店铺后台缩放：' + (Number(mz.value)
+              ? Math.round(Number(mz.value) * 100) + '%'
+              : '自动（当前 ' + Math.round((r.zoom || 1) * 100) + '%）'));
+          }
+        } catch (e) {
+          logWarn('缩放设置失败：' + ((e && e.message) || e));
+        }
+      });
+    }
   } catch (_) { /* 设置页读不到不影响主流程 */ }
 
   const syncThemeText = () => {
@@ -3767,6 +3821,494 @@ $('#btnWinMin') && $('#btnWinMin').addEventListener('click', () => winAction('mi
 $('#btnWinMax') && $('#btnWinMax').addEventListener('click', () => winAction('maximize'));
 $('#btnWinClose') && $('#btnWinClose').addEventListener('click', () => winAction('close'));
 
+// ------------------------------------------------------------------ 智能客服
+const chatState = {
+  status: null,
+  log: [],
+  kb: [],
+  conv: [],
+  selectedUid: null,
+  autoReply: false,
+  cfg: null,
+  editingId: null,
+  timer: null,
+  busy: false,
+};
+
+function chatNode(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function chatTime(ms) {
+  const d = new Date(Number(ms) || Date.now());
+  const now = new Date();
+  const p2 = (n) => String(n).padStart(2, '0');
+  const hm = p2(d.getHours()) + ':' + p2(d.getMinutes());
+  if (d.toDateString() === now.toDateString()) return hm;
+  return p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + hm;
+}
+
+function chatRateText() {
+  const c = chatState.cfg || {};
+  const min = Math.max(1, Math.round((Number(c.delayMinMs) || 1000) / 1000));
+  const max = Math.max(min, Math.round((Number(c.delayMaxMs) || 3000) / 1000));
+  const cd = c.cooldownSec == null ? 15 : Number(c.cooldownSec) || 0;
+  const cap = Number(c.hourlyCap) || 80;
+  return '新消息 ' + min + '–' + max + ' 秒内回复；同会话 ' + cd + ' 秒冷却、每小时最多 ' + cap + ' 条';
+}
+
+function renderChatStatus(s) {
+  chatState.status = s || null;
+  const el = $('#chatStatus');
+  const note = $('#chatNote');
+  const stats = $('#chatStats');
+  if (!el) return;
+  const running = !!(s && s.running);
+  el.textContent = !s ? '未连接'
+    : running && s.error ? '读取异常 · ' + s.error
+      : running && !s.baseline ? '读取会话中…'
+        : running && s.ready ? '实时读取中 · ' + (s.mallName || '') + ' · ' + (s.chats || 0) + ' 个会话'
+          : running ? '启动中…' : '未连接';
+  if (note) {
+    note.textContent = s && s.error
+      ? '读取异常：' + s.error
+      : !running && chatState.autoReply
+        ? '自动回复已开启；正在启动实时读取…'
+        : chatState.autoReply
+          ? '自动回复已开启：' + chatRateText() + '；投诉/人工/退款等会跳过。'
+          : '后台每 2.5 秒自动读取会话和新消息，不需要手动刷新；自动回复关闭时只读。';
+  }
+  if (stats) {
+    const st = s && s.stats;
+    stats.textContent = running && st
+      ? '读取 ' + st.polls + ' · 新消息 ' + st.newMessages + ' · 命中 ' + st.matched + ' · 已回 ' + (st.sent || 0)
+      : '—';
+  }
+}
+
+function chatTs(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || !n) return Date.now();
+  return String(v).length <= 10 ? n * 1000 : n;
+}
+
+function renderChatConversations() {
+  const box = $('#chatConvList');
+  if (!box) return;
+  box.textContent = '';
+  const list = chatState.conv || [];
+  if (!list.length) {
+    box.appendChild(chatNode('div', 'empty', '正在读取会话…'));
+    return;
+  }
+  for (const c of list) {
+    const uid = String(c.uid || '');
+    const row = chatNode('div', 'chat-conv' + (String(chatState.selectedUid) === uid ? ' active' : ''));
+    const av = chatNode('div', 'chat-conv-avatar', (c.nickname || '买').slice(0, 1));
+    const main = chatNode('div', 'chat-conv-main');
+    const top = chatNode('div', 'chat-conv-top');
+    top.appendChild(chatNode('b', null, c.nickname || ('买家 ' + uid.slice(-6))));
+    top.appendChild(chatNode('span', 'spacer'));
+    if (Number(c.unRead) > 0) {
+      top.appendChild(chatNode('span', 'chat-unread', Number(c.unRead) > 99 ? '99+' : String(c.unRead)));
+    }
+    top.appendChild(chatNode('span', 'chat-conv-time', chatTime(chatTs(c.last && c.last.ts))));
+    main.appendChild(top);
+    main.appendChild(chatNode('div', 'chat-conv-last', (c.last && c.last.content) || '（暂无消息）'));
+    row.appendChild(av);
+    row.appendChild(main);
+    row.addEventListener('click', () => {
+      chatState.selectedUid = String(chatState.selectedUid) === uid ? null : uid;
+      renderChatConversations();
+      renderChatLog();
+    });
+    box.appendChild(row);
+  }
+}
+
+async function loadChatConversations() {
+  try {
+    const r = await window.pdd.chatConversations();
+    if (!r || !r.ok) return;
+    chatState.conv = r.items || [];
+    if (chatState.selectedUid && !chatState.conv.some((c) => String(c.uid) === String(chatState.selectedUid))) {
+      chatState.selectedUid = null;
+    }
+    renderChatConversations();
+    renderChatLog();
+  } catch (_) { /* ignore */ }
+}
+
+function renderConversationPreview(box, c) {
+  box.appendChild(chatNode('div', 'chat-preview-head',
+    '会话：' + (c.nickname || ('买家 ' + String(c.uid || '').slice(-6))) + '（只读）'));
+  const msgs = (Array.isArray(c.recent) ? c.recent : []).slice();
+  if (c.last && !msgs.some((m) => m && m.msgId && m.msgId === c.last.msgId)) msgs.push(c.last);
+  if (!msgs.length) {
+    box.appendChild(chatNode('div', 'empty', '暂无消息'));
+    return;
+  }
+  for (const m of msgs) {
+    if (!m) continue;
+    const card = chatNode('div', 'chat-msg');
+    const top = chatNode('div', 'chat-msg-top');
+    top.appendChild(chatNode('span', null, chatTime(chatTs(m.ts))));
+    top.appendChild(chatNode('b', null, m.fromRole === 'mall_cs' ? '我' : '买家'));
+    card.appendChild(top);
+    card.appendChild(chatNode('div', 'chat-msg-body', m.content || '（非文本消息）'));
+    box.appendChild(card);
+  }
+}
+
+function renderChatLog() {
+  const box = $('#chatFeed');
+  const thread = $('#chatThread');
+  const threadTitle = $('#chatThreadTitle');
+  if (thread) thread.textContent = '';
+  if (threadTitle) threadTitle.textContent = '选择左侧会话';
+
+  if (chatState.selectedUid) {
+    const c = (chatState.conv || []).find((x) => String(x.uid) === String(chatState.selectedUid));
+    if (c) {
+      if (thread) renderConversationPreview(thread, c);
+      if (threadTitle) threadTitle.textContent = c.nickname || ('买家 ' + String(c.uid || '').slice(-6));
+    }
+  } else if (thread) {
+    thread.appendChild(chatNode('div', 'empty', '选择左侧会话查看消息'));
+  }
+
+  if (!box) return;
+  box.textContent = '';
+  const rows = chatState.log || [];
+  if (!rows.length) {
+    box.appendChild(chatNode('div', 'empty', '新消息会出现在这里'));
+    return;
+  }
+  for (const row of rows) {
+    const card = chatNode('div', 'chat-msg');
+    const top = chatNode('div', 'chat-msg-top');
+    const isSent = row.action === 'sent';
+    const isFailed = row.action === 'failed';
+    top.appendChild(chatNode('span', null, chatTime(row.at)));
+    top.appendChild(chatNode('b', null, isSent ? '自动回复' : isFailed ? '自动回复失败' : (row.nickname || ('买家 ' + String(row.uid || '').slice(-6)))));
+    if (row.mallName) top.appendChild(chatNode('span', null, row.mallName));
+    card.appendChild(top);
+    card.appendChild(chatNode('div', 'chat-msg-body', row.content || '（非文本消息）'));
+    card.appendChild(chatNode('div', 'chat-msg-hit' + (isSent ? '' : ' none'),
+      isSent ? '已自动回复 · 命中：' + (row.matchedTitle || '')
+        : isFailed ? '自动回复失败：' + (row.error || '未知')
+          : row.matchedTitle ? '命中话术：' + row.matchedTitle : '未命中话术'));
+    box.appendChild(card);
+  }
+}
+
+async function refreshChatStatus() {
+  try {
+    const r = await window.pdd.chatStatus();
+    if (r && r.ok) {
+      renderChatStatus(r.status);
+      if (r.status && r.status.running) loadChatConversations();
+    }
+  } catch (_) { /* ignore */ }
+}
+
+async function loadChatLog() {
+  try {
+    const r = await window.pdd.chatLog(100);
+    if (r && r.ok) { chatState.log = r.items || []; renderChatLog(); }
+  } catch (_) { /* ignore */ }
+}
+
+function renderKb() {
+  const box = $('#kbList');
+  const count = $('#kbCount');
+  if (!box) return;
+  if (count) count.textContent = (chatState.kb || []).length + ' 条';
+  box.textContent = '';
+  if (!(chatState.kb || []).length) {
+    box.appendChild(chatNode('div', 'empty', '还没有话术'));
+    return;
+  }
+  for (const it of chatState.kb) {
+    const card = chatNode('div', 'kb-item');
+    const h = chatNode('div', 'kb-item-h');
+    h.appendChild(chatNode('b', null, it.title || '未命名'));
+    h.appendChild(chatNode('span', 'kb-scene', it.scene || '通用'));
+    if (!it.enabled) h.appendChild(chatNode('span', 'kb-scene', '已停用'));
+    h.appendChild(chatNode('span', 'spacer'));
+    card.appendChild(h);
+    card.appendChild(chatNode('div', 'kb-kw', '关键词：' + (it.keywords || []).join('、')));
+    card.appendChild(chatNode('div', 'kb-body', it.body || ''));
+
+    const acts = chatNode('div', 'kb-actions');
+    const edit = chatNode('button', 'btn mini ghost', '编辑');
+    edit.addEventListener('click', () => openKbEditor(it));
+    const toggle = chatNode('button', 'btn mini ghost', it.enabled ? '停用' : '启用');
+    toggle.addEventListener('click', async () => {
+      const r = await window.pdd.kbSave(Object.assign({}, it, { enabled: !it.enabled }));
+      if (r && r.ok) { await loadKb(); logOk('话术已' + (it.enabled ? '停用' : '启用')); }
+      else logErr('保存失败：' + ((r && r.error) || '未知'));
+    });
+    const del = chatNode('button', 'btn mini ghost', '删除');
+    if (it.builtin) {
+      del.disabled = true;
+      del.title = '内置话术不能删除，可以停用';
+    } else {
+      let armed = false;
+      del.addEventListener('click', async () => {
+        if (!armed) {
+          armed = true;
+          del.textContent = '确认删除';
+          setTimeout(() => { if (del.isConnected) { armed = false; del.textContent = '删除'; } }, 3000);
+          return;
+        }
+        const r = await window.pdd.kbDelete(it.id);
+        if (r && r.ok) { await loadKb(); logOk('话术已删除'); }
+        else logErr('删除失败：' + ((r && r.error) || '未知'));
+      });
+    }
+    acts.appendChild(edit);
+    acts.appendChild(toggle);
+    acts.appendChild(del);
+    card.appendChild(acts);
+    box.appendChild(card);
+  }
+}
+
+async function loadKb() {
+  try {
+    const r = await window.pdd.kbList();
+    if (r && r.ok) { chatState.kb = r.items || []; renderKb(); }
+  } catch (_) { /* ignore */ }
+}
+
+function openKbEditor(it) {
+  chatState.editingId = it ? it.id : null;
+  $('#kbEditorTitle').textContent = it ? '编辑话术' : '新增话术';
+  $('#kbScene').value = it ? (it.scene || '') : '';
+  $('#kbTitle').value = it ? (it.title || '') : '';
+  $('#kbKeywords').value = it ? (it.keywords || []).join(', ') : '';
+  $('#kbExclude').value = it ? (it.exclude || []).join(', ') : '';
+  $('#kbBody').value = it ? (it.body || '') : '';
+  $('#kbEnabled').checked = it ? it.enabled !== false : true;
+  const ed = $('#kbEditor');
+  if (ed) { ed.hidden = false; ed.scrollIntoView({ block: 'nearest' }); }
+  setTimeout(() => { try { $('#kbTitle').focus(); } catch (_) {} }, 30);
+}
+
+function closeKbEditor() {
+  chatState.editingId = null;
+  const ed = $('#kbEditor');
+  if (ed) ed.hidden = true;
+}
+
+async function saveKbEditor() {
+  const body = String($('#kbBody').value || '').trim();
+  const title = String($('#kbTitle').value || '').trim();
+  if (!title) { logErr('话术标题不能为空'); $('#kbTitle').focus(); return; }
+  if (!body) { logErr('话术内容不能为空'); $('#kbBody').focus(); return; }
+  const payload = {
+    id: chatState.editingId || undefined,
+    scene: $('#kbScene').value,
+    title,
+    keywords: $('#kbKeywords').value,
+    exclude: $('#kbExclude').value,
+    body,
+    enabled: $('#kbEnabled').checked,
+  };
+  const r = await window.pdd.kbSave(payload);
+  if (r && r.ok) {
+    closeKbEditor();
+    await loadKb();
+    logOk('话术已保存：' + title);
+  } else {
+    logErr('保存失败：' + ((r && r.error) || '未知'));
+  }
+}
+
+async function testKb() {
+  const text = String($('#kbTestInput').value || '').trim();
+  if (!text) { $('#kbTestInput').focus(); return; }
+  const r = await window.pdd.kbTest(text);
+  const box = $('#kbTestResult');
+  if (!box) return;
+  box.hidden = false;
+  if (r && r.ok && r.hit) {
+    box.classList.remove('miss');
+    box.textContent = '命中《' + r.hit.title + '》  得分 ' + r.score + '\n关键词：' +
+      (r.hitKeywords || []).join('、') + '\n\n' + (r.hit.body || '');
+  } else {
+    box.classList.add('miss');
+    const cand = (r && r.candidates) || [];
+    box.textContent = '未命中任何话术' + (cand.length ? '\n候选：' + cand.map((c) => c.title).join('、') : '');
+  }
+}
+
+async function startChat() {
+  // 切店可能连续点：主进程按 mallId 自己切换监控，这里只保证最后一次结果覆盖界面。
+  const seq = (chatState.startSeq || 0) + 1;
+  chatState.startSeq = seq;
+  chatState.busy = true;
+  try {
+    const r = await window.pdd.chatStart(state.activeId || '');
+    if (seq !== chatState.startSeq) return;
+    if (r && r.ok) {
+      renderChatStatus(r.status);
+      if (r.status && r.status.error) logWarn('实时读取启动异常：' + r.status.error);
+      else logInfo(chatState.autoReply ? '实时读取已启动；自动回复已开启' : '实时读取已启动（后台每 2.5 秒刷新）');
+      setTimeout(refreshChatStatus, 1500);
+    } else {
+      logErr('实时读取启动失败：' + ((r && r.error) || '未知'));
+    }
+  } catch (e) {
+    if (seq === chatState.startSeq) logErr('实时读取启动异常：' + (e && e.message ? e.message : e));
+  } finally {
+    if (seq === chatState.startSeq) chatState.busy = false;
+  }
+}
+
+async function ensureChatSync() {
+  const s = chatState.status;
+  if (s && s.running && (!state.activeId || s.mallId === state.activeId)) return;
+  await startChat();
+}
+
+async function restartChatForMall() {
+  // 主进程的 chatStart 会切走旧店监控；不要先 stop，否则会与上一轮启动竞态。
+  chatState.status = null;
+  chatState.conv = [];
+  chatState.selectedUid = null;
+  renderChatConversations();
+  renderChatLog();
+  if (state.tab === 'chat' && state.chatTab === 'workbench') applyChatMode();
+  await ensureChatSync();
+}
+
+function applyChatMode() {
+  const web = state.chatWebMode !== false;
+  const slot = $('#chatWebSlot');
+  const body = document.querySelector('#pane-chat .chat-body');
+  const btn = $('#btnChatMode');
+  if (slot) slot.style.display = web ? 'block' : 'none';
+  if (body) body.style.display = web ? 'none' : 'block';
+  if (btn) btn.textContent = web ? '列表视图' : '网页视图';
+  if (state.tab === 'chat' && state.chatTab === 'workbench') {
+    window.pdd.chatShow(web, state.activeId || '').catch(() => {});
+  }
+  scheduleSync();
+  if (web) setTimeout(scheduleSync, 300);
+}
+
+function setChatTab(name) {
+  const tab = name === 'kb' ? 'kb' : 'workbench';
+  state.chatTab = tab;
+  $$('[data-chat-tab]').forEach((b) => b.classList.toggle('active', b.dataset.chatTab === tab));
+  const wb = $('#chatWorkbench');
+  const kb = $('#chatKbPage');
+  if (wb) wb.classList.toggle('active', tab === 'workbench');
+  if (kb) kb.classList.toggle('active', tab === 'kb');
+  const acts = $('#chatWorkbenchActions');
+  if (acts) acts.style.display = tab === 'workbench' ? 'flex' : 'none';
+  if (state.tab === 'chat') {
+    if (tab === 'workbench') {
+      applyChatMode();
+    } else {
+      window.pdd.chatShow(false).catch(() => {});
+      scheduleSync();
+    }
+  }
+}
+
+async function loadChatConfig() {
+  try {
+    const r = await window.pdd.chatConfig();
+    if (!r || !r.ok) return;
+    chatState.cfg = r.config || null;
+    chatState.autoReply = !!r.config.autoReply;
+    const cb = $('#chatAutoReply');
+    if (cb) cb.checked = chatState.autoReply;
+    if (chatState.autoReply) logWarn('自动回复已开启（将自动启动实时读取）');
+  } catch (_) { /* ignore */ }
+}
+
+async function initChat() {
+  await loadChatConfig();
+  if (chatState.autoReply) startChat();
+  $$('[data-chat-tab]').forEach((b) => {
+    b.addEventListener('click', () => setChatTab(b.dataset.chatTab));
+  });
+
+  const test = $('#btnKbTest');
+  if (test) test.addEventListener('click', testKb);
+  const input = $('#kbTestInput');
+  if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') testKb(); });
+  const add = $('#btnKbNew');
+  if (add) add.addEventListener('click', () => openKbEditor(null));
+  const close = $('#btnKbClose');
+  if (close) close.addEventListener('click', closeKbEditor);
+  const save = $('#btnKbSave');
+  if (save) save.addEventListener('click', saveKbEditor);
+  const clear = $('#btnChatClear');
+  if (clear) clear.addEventListener('click', async () => {
+    const r = await window.pdd.chatLogClear();
+    if (r && r.ok) { chatState.log = []; renderChatLog(); logInfo('聊天记录已清空'); }
+  });
+  const mode = $('#btnChatMode');
+  if (mode) mode.addEventListener('click', () => {
+    state.chatWebMode = state.chatWebMode === false;
+    applyChatMode();
+  });
+  const auto = $('#chatAutoReply');
+  if (auto) auto.addEventListener('change', async () => {
+    const on = auto.checked;
+    if (on && !window.confirm('自动回复会对真实买家发送消息，确定开启？')) {
+      auto.checked = false;
+      return;
+    }
+    const r = await window.pdd.chatConfigSet({ autoReply: on });
+    if (!r || !r.ok) {
+      auto.checked = !on;
+      logErr('自动回复设置失败：' + ((r && r.error) || '未知'));
+      return;
+    }
+    chatState.autoReply = on;
+    chatState.cfg = r.config || chatState.cfg;
+    renderChatStatus(chatState.status);
+    if (on) {
+      logWarn('自动回复已开启：匹配到话术后会发送给买家');
+      ensureChatSync();
+    } else {
+      logInfo('自动回复已关闭（实时读取仍继续）');
+    }
+  });
+
+  if (window.pdd.onChat) {
+    window.pdd.onChat((ev) => {
+      if (!ev) return;
+      if (ev.type === 'message' && ev.row) {
+        chatState.log.unshift(ev.row);
+        if (chatState.log.length > 100) chatState.log.pop();
+        renderChatLog();
+      } else if (ev.type === 'status') {
+        renderChatStatus(ev.status);
+        if (ev.status && ev.status.running) loadChatConversations();
+      }
+    });
+  }
+
+  await refreshChatStatus();
+  await loadChatLog();
+  await loadKb();
+  await loadChatConversations();
+
+  chatState.timer = setInterval(() => {
+    if (state.tab === 'chat') refreshChatStatus();
+  }, 5000);
+}
+
 // ------------------------------------------------------------------ 启动
 (async () => {
   initCollector();
@@ -3775,6 +4317,7 @@ $('#btnWinClose') && $('#btnWinClose').addEventListener('click', () => winAction
   try { if (window.pdd.musicTheme) window.pdd.musicTheme(currentTheme()); } catch (_) { /* ignore */ }
   logInfo('界面已就绪');
   await refreshMalls();
+  await initChat();
   await refreshPool();
   await refreshBatch();
   await loadFinanceCosts();

@@ -19,6 +19,8 @@ contextBridge.exposeInMainWorld('pdd', {
     return () => ipcRenderer.removeListener('music:theme', h);
   },
   addMall: (name) => ipcRenderer.invoke('malls:add', name),
+  mallZoomState: () => ipcRenderer.invoke('app:mallZoomState'),
+  setMallZoom: (value) => ipcRenderer.invoke('app:setMallZoom', value),
   removeMall: (id) => ipcRenderer.invoke('malls:remove', id),
   activateMall: (id) => ipcRenderer.invoke('malls:activate', id),
 
@@ -71,8 +73,28 @@ contextBridge.exposeInMainWorld('pdd', {
   draftsList: (args) => ipcRenderer.invoke('drafts:list', args || {}),
   draftsDelete: (ids) => ipcRenderer.invoke('drafts:delete', { ids }),
 
+  // 智能客服（知识库 + 只读监听）
+  kbList: () => ipcRenderer.invoke('kb:list'),
+  kbSave: (entry) => ipcRenderer.invoke('kb:save', entry),
+  kbDelete: (id) => ipcRenderer.invoke('kb:delete', id),
+  kbTest: (text) => ipcRenderer.invoke('kb:test', { text }),
+  chatConfig: () => ipcRenderer.invoke('chat:config'),
+  chatConfigSet: (patch) => ipcRenderer.invoke('chat:configSet', patch),
+  chatStart: (mallId) => ipcRenderer.invoke('chat:start', { mallId }),
+  chatStop: () => ipcRenderer.invoke('chat:stop'),
+  chatStatus: () => ipcRenderer.invoke('chat:status'),
+  chatConversations: () => ipcRenderer.invoke('chat:conversations'),
+  chatLog: (limit) => ipcRenderer.invoke('chat:log', { limit }),
+  chatLogClear: () => ipcRenderer.invoke('chat:logClear'),
+  onChat: (cb) => {
+    const h = (_e, payload) => cb(payload);
+    ipcRenderer.on('chat:event', h);
+    return () => ipcRenderer.removeListener('chat:event', h);
+  },
+
   // 采集会话（买家账号登录，读别人的商品链接）
   collectorShow: (on) => ipcRenderer.invoke('collector:show', on),
+  chatShow: (on, mallId) => ipcRenderer.invoke('chat:viewShow', { on, mallId }),
   collectorNavigate: (url) => ipcRenderer.invoke('collector:navigate', url),
   collectorEval: (code) => ipcRenderer.invoke('collector:eval', { code }),
   collectorRead: () => ipcRenderer.invoke('collector:read'),

@@ -11,7 +11,24 @@ const TRACE_FILE = path.join(os.tmpdir(), 'pdd-trace.log');
 const BOOT_FILE = (!process.defaultApp && process.resourcesPath)
   ? path.join(path.dirname(process.execPath), 'boot.log')
   : null;
-const MALL_ZOOM = 0.7; // 店铺后台视图默认缩放：页面内容更紧凑，一屏看更多
+const DEFAULT_MALL_ZOOM = 0.7; // 小屏默认：内容更紧凑
+/**
+ * 店铺视图缩放。大屏/高 DPI 下发糊的根因是「系统缩放 × 页面缩放」得到非整数比例：
+ * 例如 1.5 × 0.7 = 1.05，Chromium 只能做子像素重采样，文字就糊。
+ * 所以高 DPI / 大屏默认用 1.0（整数页面缩放），让 Chromium 按真实设备像素渲染。
+ * 用户可以在 设置 → 性能 里手动选 70%–100% 或「自动」。
+ */
+function effectiveMallZoom() {
+  const v = Number(userSettings.mallZoom);
+  if (Number.isFinite(v) && v >= 0.5 && v <= 2) return v;
+  try {
+    const d = screen.getPrimaryDisplay();
+    const sf = d.scaleFactor || 1;
+    const physicalW = Math.round((d.workAreaSize.width || 0) * sf);
+    if (sf >= 1.25 || physicalW >= 2560) return 1;
+  } catch (_) { /* ignore */ }
+  return DEFAULT_MALL_ZOOM;
+}
 /**
  * 登录页必须用整数缩放，且只能用 1.0。
  *
@@ -39,11 +56,11 @@ function isLoginUrl(u) {
   return /\/login(?:[\/?#]|$)/i.test(String(u || ''));
 }
 function mallZoomFor(url) {
-  return isLoginUrl(url) ? LOGIN_ZOOM : MALL_ZOOM;
+  return isLoginUrl(url) ? LOGIN_ZOOM : effectiveMallZoom();
 }
 function applyMallZoom(wc) {
   if (!wc || wc.isDestroyed()) return;
-  let z = MALL_ZOOM;
+  let z = DEFAULT_MALL_ZOOM;
   try { z = mallZoomFor(wc.getURL()); } catch (_) { /* ignore */ }
   try { wc.setZoomFactor(z); } catch (_) { /* ignore */ }
 }
@@ -628,15 +645,18 @@ function focusMainWindow() {
   return true;
 }
 
-function detachView() {
-  if (!mainWindow || !attachedId) return;
-  const target = (attachedId === '__collector__')
+function detachView(targetOverride) {
+  if (!mainWindow) return;
+  if (!targetOverride && !attachedId) return;
+  const target = targetOverride || ((attachedId === '__collector__')
     ? (collectorView && !collectorView.webContents.isDestroyed() ? collectorView : null)
-    : (malls.get(attachedId) || {}).view;
+    : (attachedId && attachedId.indexOf('__chat__') === 0)
+      ? (chatView && !chatView.webContents.isDestroyed() ? chatView : null)
+      : (malls.get(attachedId) || {}).view);
   if (target) {
     try { mainWindow.contentView.removeChildView(target); } catch (_) { /* ignore */ }
   }
-  attachedId = null;
+  if (!targetOverride || (attachedId && attachedId.indexOf('__chat__') === 0)) attachedId = null;
   // 视图摘掉后必须把键盘焦点交还 HTML 层，否则弹窗输入框打不进字
   focusMainWindow();
 }
@@ -652,6 +672,45 @@ const { COLLECTOR_READ_JS } = require('./lib/collector');
 const COLLECTOR_PARTITION = 'persist:collector';
 const COLLECTOR_HOME = 'https://mobile.yangkeduo.com/';
 let collectorView = null;
+
+// ---------------------------------------------------------------- 客服网页视图
+// 每店只保留一个 chat 页，常驻缓存；可见视图和实时读取共用它。
+// 之前「可见视图 + 隐藏监听窗」同店各开一个 chat 页，会互相踢成「账户在别处登录」。
+const CHAT_URL = 'https://mms.pinduoduo.com/chat-merchant/index.html';
+const chatViews = new Map();
+let chatView = null;
+
+function getChatView(mall) {
+  let v = chatViews.get(mall.id);
+  if (v && !v.webContents.isDestroyed()) {
+    chatView = v;
+    return v;
+  }
+  v = new WebContentsView({
+    webPreferences: {
+      partition: mall.partition,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+  chatViews.set(mall.id, v);
+  chatView = v;
+  try { stripElectronUA(v.webContents); } catch (_) { /* ignore */ }
+  try { applyMallZoom(v.webContents); } catch (_) { /* ignore */ }
+  v.webContents.on('did-finish-load', () => {
+    try { applyMallZoom(v.webContents); } catch (_) { /* ignore */ }
+    log('info', '[智能客服] 网页加载完成: ' + v.webContents.getURL().slice(0, 100));
+  });
+  v.webContents.on('did-navigate', (_e, url) => {
+    log('info', '[智能客服] 网页导航: ' + String(url).slice(0, 110));
+  });
+  v.webContents.loadURL(CHAT_URL);
+  trace('chat view created for ' + mall.id);
+  return v;
+}
+
 
 function getCollector() {
   if (collectorView && !collectorView.webContents.isDestroyed()) return collectorView;
@@ -709,10 +768,16 @@ let viewKind = 'mall';
 // viewKind 是模块级 let，拆出去的文件不能按值接收（改了不回写）。
 // 需要读写它的域通过这两个函数拿，不要直接传变量。
 function getViewKind() { return viewKind; }
-function setViewKind(k) { viewKind = k === 'collector' ? 'collector' : 'mall'; }
+function setViewKind(k) {
+  viewKind = (k === 'collector' || k === 'chat') ? k : 'mall';
+}
 
 function activeView() {
   if (viewKind === 'collector') return getCollector();
+  if (viewKind === 'chat') {
+    const m = currentMall();
+    return m ? getChatView(m) : null;
+  }
   const m = currentMall();
   return m ? m.view : null;
 }
@@ -724,7 +789,9 @@ function attachView() {
     detachView();
     return;
   }
-  const key = (viewKind === 'collector') ? '__collector__' : (currentMall() || {}).id;
+  const key = (viewKind === 'collector') ? '__collector__'
+    : (viewKind === 'chat') ? ('__chat__:' + ((currentMall() || {}).id || ''))
+      : (currentMall() || {}).id;
   if (!key) { detachView(); return; }
   if (attachedId && attachedId !== key) detachView();
   if (attachedId !== key) {
@@ -739,7 +806,9 @@ function applyBounds() {
   if (!attachedId || !mainWindow) return;
   const v = (attachedId === '__collector__')
     ? (collectorView && !collectorView.webContents.isDestroyed() ? collectorView : null)
-    : (malls.get(attachedId) || {}).view;
+    : (attachedId && attachedId.indexOf('__chat__') === 0)
+      ? (chatView && !chatView.webContents.isDestroyed() ? chatView : null)
+      : (malls.get(attachedId) || {}).view;
   if (!v) return;
   try {
     v.setBounds({
@@ -844,6 +913,28 @@ ipcMain.handle('malls:add', (_e, name) => {
   return info;
 });
 
+// 店铺后台缩放：解决大屏 / 高 DPI 下「系统缩放 × 页面缩放」非整数导致的发糊
+ipcMain.handle('app:mallZoomState', () => ({
+  configured: Number(userSettings.mallZoom) || 0,
+  zoom: effectiveMallZoom(),
+}));
+ipcMain.handle('app:setMallZoom', (_e, value) => {
+  const v = Number(value) || 0;
+  try {
+    let cur = {};
+    try { cur = JSON.parse(fs.readFileSync(USER_SETTINGS_FILE, 'utf8')) || {}; } catch (_) { /* ignore */ }
+    cur.mallZoom = (v >= 0.5 && v <= 2) ? v : 0;
+    writeJsonAtomic(USER_SETTINGS_FILE, cur);
+    userSettings = cur;
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+  for (const m of malls.values()) {
+    try { applyMallZoom(m.view.webContents); } catch (_) { /* ignore */ }
+  }
+  return { ok: true, configured: Number(userSettings.mallZoom) || 0, zoom: effectiveMallZoom() };
+});
+
 ipcMain.handle('malls:remove', (_e, id) => {
   const m = malls.get(id);
   if (!m) return false;
@@ -852,6 +943,14 @@ ipcMain.handle('malls:remove', (_e, id) => {
     attachedId = null;
   }
   try { m.view.webContents.close(); } catch (_) { /* ignore */ }
+  // 智能客服为每店缓存了一个 chat 页，删店时一并释放，避免残留会话占着登录态
+  const cv = chatViews.get(id);
+  if (cv) {
+    chatViews.delete(id);
+    if (chatView === cv) chatView = null;
+    if (attachedId === '__chat__:' + id) detachView(cv);
+    try { cv.webContents.close(); } catch (_) { /* ignore */ }
+  }
   malls.delete(id);
   // 采集箱里指向这个店的条目降级：清 id、留名字、打标记。
   // 否则旧条目的 sourceMallId 永远指向一个不存在的店（AGENTS §8）。
@@ -876,6 +975,29 @@ ipcMain.handle('view:toggle', (_e, visible) => {
   attachView();
   if (!viewVisible) focusMainWindow();   // 摘视图后把键盘焦点还给 HTML 层
   return viewVisible;
+});
+
+// 智能客服：网页视图（官方 mms chat 页，共用当前店铺 partition）
+ipcMain.handle('chat:viewShow', (_e, payload) => {
+  const on = typeof payload === 'object' ? !!payload.on : !!payload;
+  const mallId = typeof payload === 'object' ? String(payload.mallId || '') : '';
+  if (on) {
+    const m = (mallId && malls.get(mallId)) || currentMall();
+    if (!m) return { ok: false, error: '还没有店铺' };
+    const old = chatView;
+    const next = getChatView(m);
+    if (attachedId && attachedId.indexOf('__chat__') === 0 && old && old !== next) detachView(old);
+    setViewKind('chat');
+    attachView();
+  } else {
+    // 只有当前确实是 chat 时才切回 mall；否则会把刚切好的 collector 视图摘掉
+    if (getViewKind() === 'chat') {
+      setViewKind('mall');
+      detachView();
+    }
+    focusMainWindow();
+  }
+  return { ok: true, kind: getViewKind() };
 });
 
 /** 渲染层弹窗打开前调用：确保窗口拿回键盘焦点 */
@@ -3272,6 +3394,17 @@ require('./ipc/size')({
 require('./ipc/inspect')({
   ipcMain, fs, path, DATA_DIR, pool,
   log,
+});
+
+// 智能客服：本地话术库 + 聊天页实时读取 / 自动回复
+require('./ipc/kb')({
+  ipcMain, path, DATA_DIR, writeJsonAtomic, trace,
+});
+require('./ipc/chat')({
+  ipcMain, path, DATA_DIR, malls, currentMall,
+  getChatView, sleep, trace,
+  getMainWindow: () => mainWindow,
+  app,
 });
 
 require('./ipc/collect')({
