@@ -14,6 +14,7 @@
  */
 
 const crypto = require('crypto');
+const fs = require('fs');
 
 const READ_JS = `(() => {
   try {
@@ -87,7 +88,8 @@ function sendJs(uid, text) {
     const r = btn.getBoundingClientRect();
     if (!r || r.width <= 0 || r.height <= 0) return { ok: false, error: 'no-send-button' };
     if (r.top < 0 || r.left < 0 || r.bottom > innerHeight || r.right > innerWidth) {
-      return { ok: false, error: 'send-button-offscreen', rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
+      // 按钮被滚出视口，同样用页面自身方法兜底，不要直接失败
+      return { ok: false, needVueSend: true, text, input: ta.value || '', rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
     }
     return {
       ok: false,
@@ -178,6 +180,31 @@ module.exports = function registerChat(ctx) {
   let mon = null;
   let startSeq = 0;
 
+  // 发送频率计数落盘：切店 / 重启后不能把 15 秒冷却和每小时 80 条清零。
+  const rateFile = path.join(dir, 'rate.json');
+  let rate = { hourStamp: 0, hourCount: 0, lastSentAt: {} };
+  try {
+    const raw = JSON.parse(fs.readFileSync(rateFile, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      rate.hourStamp = Number(raw.hourStamp) || 0;
+      rate.hourCount = Number(raw.hourCount) || 0;
+      rate.lastSentAt = raw.lastSentAt && typeof raw.lastSentAt === 'object' ? raw.lastSentAt : {};
+    }
+  } catch (_) { /* 首次运行没有 rate.json */ }
+
+  function saveRate() {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const entries = Object.entries(rate.lastSentAt)
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .slice(0, 500);
+      rate.lastSentAt = Object.fromEntries(entries);
+      const tmp = rateFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(rate), 'utf8');
+      fs.renameSync(tmp, rateFile);
+    } catch (_) { /* 计数落盘失败不影响发送 */ }
+  }
+
   function stopMonitor(m) {
     if (!m) return;
     m.running = false;
@@ -202,6 +229,22 @@ module.exports = function registerChat(ctx) {
         if (uid && mid) m.seen.add(m.mallId + '|' + uid + '|' + mid);
       }
     } catch (_) { /* 日志读不到不影响新消息 */ }
+  }
+
+  function markAllSeen(m, chats) {
+    let n = 0;
+    for (const c of (chats || [])) {
+      if (!c || !c.uid) continue;
+      const byId = new Map();
+      for (const msg of (c.recent || [])) if (msg && msg.msgId) byId.set(msg.msgId, msg);
+      if (c.last && c.last.msgId) byId.set(c.last.msgId, c.last);
+      for (const msg of byId.values()) {
+        const mid = msg.msgId || ((msg.ts || '') + ':' + String(msg.content || '').slice(0, 40));
+        m.seen.add(m.mallId + '|' + c.uid + '|' + mid);
+        n += 1;
+      }
+    }
+    return n;
   }
 
   function status() {
@@ -307,11 +350,12 @@ module.exports = function registerChat(ctx) {
     if (hasStopWord(text, cfg.stopWords)) return { ok: false, reason: 'stop-word' };
     if (m.pendingUids.has(uid)) return { ok: false, reason: 'pending' };
     if (m.sentKeys.has(key)) return { ok: false, reason: 'duplicate' };
-    const last = m.lastSentAtByUid.get(uid) || 0;
+    const rateKey = m.mallId + '|' + uid;
+    const last = Number(rate.lastSentAt[rateKey]) || 0;
     if (last && Date.now() - last < cfg.cooldownSec * 1000) return { ok: false, reason: 'cooldown' };
     const hour = Math.floor(Date.now() / 3600000);
-    if (m.hourStamp !== hour) { m.hourStamp = hour; m.hourCount = 0; }
-    if (m.hourCount >= cfg.hourlyCap) return { ok: false, reason: 'hour-cap' };
+    if (rate.hourStamp !== hour) { rate.hourStamp = hour; rate.hourCount = 0; saveRate(); }
+    if (rate.hourCount >= cfg.hourlyCap) return { ok: false, reason: 'hour-cap' };
     return { ok: true };
   }
 
@@ -347,14 +391,16 @@ module.exports = function registerChat(ctx) {
         matchedId: matched.hit.id,
         matchedTitle: matched.hit.title,
         action: r.ok ? 'sent' : 'failed',
+        via: r.via || (r.click ? 'click' : ''),
         inboundMsgId: msg.msgId || '',
         error: r.ok ? null : (r.error || 'unknown'),
       };
       store.appendLog(dir, row);
       if (r.ok) {
         m.stats.sent += 1;
-        m.lastSentAtByUid.set(uid, Date.now());
-        m.hourCount += 1;
+        rate.lastSentAt[m.mallId + '|' + uid] = Date.now();
+        rate.hourCount += 1;
+        saveRate();
       } else {
         m.stats.failed += 1;
       }
@@ -403,22 +449,40 @@ module.exports = function registerChat(ctx) {
       // 关键：如果之前 chatList 是空（页面还没 hydrate / 刚重载），
       // 不能拿空列表建基线；等它变成 N 条时要把当前消息全部记进 seen，
       // 否则重启后会把历史消息当新消息重放，甚至自动回复几十分钟前的“你好”。
+      //
+      // 另外，会话数 N→N+k、或某个会话的 recent 列表稍后才补齐，也会把旧消息
+      // 当新消息。启动后前 30 轮（约 75 秒）内，只要列表增长、或只有 recent
+      // 变化而 lastMessage 没变，就按 hydrate 处理：全部记进 seen、不回复。
       const prevChats = Number(m.chatCountPrev) || 0;
+      const prevHydKey = m.hydKey || '';
+      const prevLastIds = m.lastIds instanceof Map ? m.lastIds : new Map();
+      const nextLastIds = new Map();
+      let lastChanged = false;
+      for (const c of (r.chats || [])) {
+        if (!c || !c.uid) continue;
+        const uid = String(c.uid);
+        const mid = String((c.last && c.last.msgId) || '');
+        if (mid) nextLastIds.set(uid, mid);
+        if (prevLastIds.has(uid) && mid && prevLastIds.get(uid) !== mid) lastChanged = true;
+      }
+      m.lastIds = nextLastIds;
+
+      const hydKey = (r.chats || []).map((c) => {
+        if (!c) return '';
+        const recent = Array.isArray(c.recent) ? c.recent.length : 0;
+        return String(c.uid || '') + ':' + String((c.last && c.last.msgId) || '') + ':' + recent;
+      }).join('|');
+      if (hydKey === m.stableKey) m.stableCount = (Number(m.stableCount) || 0) + 1;
+      else { m.stableKey = hydKey; m.stableCount = 0; }
+      m.hydKey = hydKey;
       m.chatCountPrev = m.chats;
-      if (m.baseline && prevChats === 0 && m.chats > 0) {
-        let n = 0;
-        for (const c of (r.chats || [])) {
-          if (!c || !c.uid) continue;
-          const byId = new Map();
-          for (const msg of (c.recent || [])) if (msg && msg.msgId) byId.set(msg.msgId, msg);
-          if (c.last && c.last.msgId) byId.set(c.last.msgId, c.last);
-          for (const msg of byId.values()) {
-            const mid = msg.msgId || ((msg.ts || '') + ':' + String(msg.content || '').slice(0, 40));
-            m.seen.add(m.mallId + '|' + c.uid + '|' + mid);
-            n += 1;
-          }
-        }
-        trace('chat baseline rebuilt after hydrate: ' + n + ' messages, ' + m.chats + ' conversations');
+
+      const grew = m.chats > prevChats;
+      const hydrationOnly = hydKey !== prevHydKey && !lastChanged;
+      if (m.baseline && m.stats.polls < 30 && (grew || (prevChats > 0 && hydrationOnly))) {
+        const n = markAllSeen(m, r.chats);
+        m.stableCount = 0;
+        trace('chat baseline rebuilt after list change: ' + n + ' messages, ' + m.chats + ' conversations, grew=' + grew);
         sendEvent({ type: 'status', status: status() });
         return;
       }
@@ -476,12 +540,12 @@ module.exports = function registerChat(ctx) {
 
       const wasBaseline = m.baseline;
       if (!m.baseline) {
-        // 不能在第一轮就置 baseline：聊天页刚打开时 store 已存在但 chatList 还是 0，
-        // 下一轮同步出 14 条会话，会把每条会话的最后一条消息当成“新消息”重放。
-        // 所以等 chatList 真正有会话再建基线；空店最多等 20 轮（约 50 秒）。
-        if (m.chats > 0 || m.stats.polls >= 20) {
+        // 不能第一轮就置 baseline：页面 chatList 可能只先给 1 个会话，
+        // 其余会话稍后补齐。要求列表连续 3 轮稳定（stableCount>=2）才允许回复；
+        // 空店最多等 20 轮（约 50 秒）。
+        if (m.stats.polls >= 20 || (m.chats > 0 && (Number(m.stableCount) || 0) >= 2)) {
           m.baseline = true;
-          trace('chat baseline: ' + m.seen.size + ' messages, ' + m.chats + ' conversations');
+          trace('chat baseline: ' + m.seen.size + ' messages, ' + m.chats + ' conversations, stable=' + m.stableCount);
         }
       }
       for (const row of fresh) sendEvent({ type: 'message', row });
@@ -532,13 +596,14 @@ module.exports = function registerChat(ctx) {
       error: null,
       chats: 0,
       chatCountPrev: 0,
+      hydKey: '',
+      stableKey: '',
+      stableCount: 0,
+      lastIds: new Map(),
       lastChats: [],
       stats: { polls: 0, newMessages: 0, matched: 0, sent: 0, failed: 0, skipped: 0 },
       pendingUids: new Set(),
-      lastSentAtByUid: new Map(),
       sentKeys: new Set(),
-      hourStamp: 0,
-      hourCount: 0,
       seen: new Set(),
       timer: null,
     };
@@ -565,6 +630,7 @@ module.exports = function registerChat(ctx) {
         cur.running = false;
         cur.ready = false;
         cur.error = '渲染进程退出：' + String((d && d.reason) || 'unknown');
+        if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
         sendEvent({ type: 'status', status: status() });
       });
       wc.on('destroyed', () => {
@@ -573,6 +639,7 @@ module.exports = function registerChat(ctx) {
         cur.running = false;
         cur.ready = false;
         cur.wc = null;
+        if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
         sendEvent({ type: 'status', status: status() });
       });
     }

@@ -254,9 +254,9 @@
 | 聊天发送按钮只认 trusted 事件 | 实测（2026-11-28） | chat 页发送处理器是 `t && t.isTrusted !== undefined && !t.isTrusted \|\| (真正发送)`。页面内 `btn.click()` 是 **untrusted=false**，会被静默吞掉：输入框留着文字、消息不发出，`lastMessage` 不变（日志报 `unknown` / `send-not-accepted`）。必须用 `webContents.sendInputEvent` 的 `mouseMove/mouseDown/mouseUp`，坐标 = `getBoundingClientRect` 中心 × `getZoomFactor()`（实测 0.8 时点「全部会话」命中，事件 `isTrusted=true`）。用空白文本验证：会弹「不能发送空白信息」且不产生消息。**视图未挂到窗口时 `innerWidth=0`，坐标点击无效（`send-button-offscreen`），兜底走页面 `middlePanel` 的发送方法（无 event 参数，绕过 isTrusted 判断）** |
 | 自动回复发送通道 | 实测（2026-11-28，阿泽made） | 自动回复已实际发出：`chat-log.ndjson` 出现 `action:'sent'`（18:27:45、18:30:07，`inboundMsgId` 分别 1795859962849 / 1795860918173），`from.role='mall_cs'`。可见时走 trusted click；后台 `viewport=0` 时走 Vue 兜底。两条路径都用空白文本验证过不会误发 |
 | 自动回复重启重放 | 实测 + 修复（2026-11-28） | 进程重启后内存 `seen` 为空；`chatList` 的会话数先到、每个会话的 `messageList` 可能稍后才补齐，只按「会话数>0」建基线会把历史消息当新消息。实测 28 分钟前的「你好」被重新自动回复。修复：① `baseline && prevChats===0 && chats>0` 时重建基线，把当前所有消息记入 `seen`；② 启动时从 `chat-log.ndjson` 最近 2000 行恢复 `seen`（`mallId\|uid\|inboundMsgId/msgId`），已观察/已发/失败过的入站不再重放。修复后重启 20 秒内无旧消息重放 |
-| 自动回复开关 | 实现（2026-11-28） | `app/userdata/kb/config.json` 的 `autoReply` 默认 `false`；界面「自动回复」勾选 + 二次确认。只对新买家文本、匹配话术后发送；**延迟 1–3 秒、同会话 15 秒冷却、每小时最多 80 条**（2026-11-28 提速，原 3–15 秒 / 60 秒 / 20 条）；停发词（人工/投诉/退款等）跳过；关闭开关会取消未发队列。发送走 `#replyTextarea` + trusted click（后台走 Vue 兜底）。**2026-11-28 用户明确开启后已实际发送；没有用户当次同意不要打开** |
+| 自动回复开关 | 实现（2026-11-28） | `app/userdata/kb/config.json` 的 `autoReply` 默认 `false`；界面「自动回复」勾选 + 二次确认。只对新买家文本、匹配话术后发送；**延迟 1–3 秒、同会话 15 秒冷却、每小时最多 80 条**（2026-11-28 提速，原 3–15 秒 / 60 秒 / 20 条）；冷却与小时计数落盘 `kb/rate.json`，切店/重启不清零。停发词（人工/投诉/退款等）跳过；关闭开关会取消未发队列。发送走 `#replyTextarea` + trusted click（后台走 Vue 兜底）。**2026-11-28 用户明确开启后已实际发送；没有用户当次同意不要打开** |
 | 切店不再重复开 chat 页 | 实测（2026-11-28） | 旧实现「可见网页 + 隐藏监听窗」同店各开一个 `chat-merchant`，两个 IM 连接互踢，弹出「账户在别处登录」。现在 `main.js` 的 `chatViews` 每店缓存一个 `WebContentsView`，可见页与实时读取共用同一个 `webContents`；`chat:start` 按 `mallId` 切监控并带 `startSeq` 防旧启动回写。实测 布丁↔阿泽made 连续 3 轮 + 300ms 连点，`chat-merchant` target 恒为 2 个，无「别处登录」，最终状态与 activeId 一致 |
-| 智能客服实时读取自动启动 | 实测（2026-11-28） | 进入「智能客服」页签自动 `chatStart`，每 2.5 秒读会话；不再有开始/停止按钮。切店走左侧店铺列表，`restartChatForMall` 停旧 monitor、重建网页视图、按新店重连（布丁 18 会话 → 阿泽made 14 会话）。商品列表进入页自动 `listGoods`，右上角读取按钮已移除 |
+| 智能客服实时读取自动启动 | 实测（2026-11-28） | 进入「智能客服」页签自动 `chatStart`，每 2.5 秒读会话；不再有开始/停止按钮。切店走左侧店铺列表，`restartChatForMall` 停旧 monitor、复用该店缓存的 chat 视图、按新店重连（布丁 18 会话 → 阿泽made 14 会话）。商品列表进入页自动 `listGoods`，右上角读取按钮已移除 |
 | 大屏发糊 = 非整数缩放 | 实测（2026-11-28） | 系统 150% × 页面 0.7 = 1.05，非整数比例触发子像素重采样。`effectiveMallZoom()`：高 DPI（scaleFactor≥1.25）或物理宽≥2560 自动用 1.0；设置里可手动 70–100%。登录页仍强制 1.0 |
 
 ---
@@ -431,7 +431,9 @@ TriageRow {
 
 **已修**：
 - 切店「账户在别处登录」：每店只缓存一个 `chat-merchant` 的 `WebContentsView`，可见网页与实时读取共用同一 `webContents`；视图 key 带店铺 id，`startSeq` 防过期启动回写。实测 3 轮切换与 300ms 连点均无弹窗、target 数恒为店铺数（§3）。
-- `openCopyDialog()` 会重置 `#copyPublish`；`#copyOk` 完成后 `onclick` 改为 `close`- `#copyFactor` 加了 `input/change/keyup` 监听，改倍数时价格预览实时更新
+- 切店后旧 chat 视图残留在窗口上：`detachView()` / `applyBounds()` 改为按 `attachedId` 里的 mallId 反查 `chatViews`，不再用会被 `activeView()` 换成新店的全局 `chatView`；否则摘的是新视图、旧视图还盖在商品页上。
+- `openCopyDialog()` 会重置 `#copyPublish`；`#copyOk` 完成后 `onclick` 改为 `close`
+- `#copyFactor` 加了 `input/change/keyup` 监听，改倍数时价格预览实时更新
 - `copyGoods` / `collectGoods` 改为**按 `goods_id` 精确认商品**（`goodsId` 参数），不再依赖列表下标；找不到就明确报错
 - 两个批量前置缺陷已清除，批量队列已启用
 - `refreshStatus()` 改为并发检测 + 状态缓存：单店 IPC 异常不再中断整轮；`refreshMalls` 重绘时灯不再闪回灰色；页面导航/加载期间不会把健康店铺误报成红色离线

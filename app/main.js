@@ -645,13 +645,28 @@ function focusMainWindow() {
   return true;
 }
 
+/**
+ * 当前真正挂在窗口上的 chat 视图。
+ *
+ * 不能直接用全局 chatView：attachView() 会先调 activeView()，而 activeView()
+ * 里的 getChatView(currentMall()) 会把 chatView 换成新店视图；此时再按
+ * attachedId 摘旧视图，就会摘错（新视图没挂、旧视图留在窗口上）。
+ * 必须按 attachedId 里的 mallId 反查 chatViews。
+ */
+function attachedChatView() {
+  if (!attachedId || attachedId.indexOf('__chat__:') !== 0) return null;
+  const id = attachedId.slice('__chat__:'.length);
+  const v = chatViews.get(id);
+  return v && !v.webContents.isDestroyed() ? v : null;
+}
+
 function detachView(targetOverride) {
   if (!mainWindow) return;
   if (!targetOverride && !attachedId) return;
   const target = targetOverride || ((attachedId === '__collector__')
     ? (collectorView && !collectorView.webContents.isDestroyed() ? collectorView : null)
     : (attachedId && attachedId.indexOf('__chat__') === 0)
-      ? (chatView && !chatView.webContents.isDestroyed() ? chatView : null)
+      ? (attachedChatView() || (chatView && !chatView.webContents.isDestroyed() ? chatView : null))
       : (malls.get(attachedId) || {}).view);
   if (target) {
     try { mainWindow.contentView.removeChildView(target); } catch (_) { /* ignore */ }
@@ -807,7 +822,7 @@ function applyBounds() {
   const v = (attachedId === '__collector__')
     ? (collectorView && !collectorView.webContents.isDestroyed() ? collectorView : null)
     : (attachedId && attachedId.indexOf('__chat__') === 0)
-      ? (chatView && !chatView.webContents.isDestroyed() ? chatView : null)
+      ? (attachedChatView() || (chatView && !chatView.webContents.isDestroyed() ? chatView : null))
       : (malls.get(attachedId) || {}).view;
   if (!v) return;
   try {

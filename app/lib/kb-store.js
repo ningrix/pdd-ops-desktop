@@ -26,7 +26,7 @@ const DEFAULT_CONFIG = {
   cooldownSec: 15,
   hourlyCap: 80,
   testMode: true,
-  stopWords: ['人工', '转人工', '投诉', '12315', '差评', '举报', '骗子', '起诉', '曝光'],
+  stopWords: ['人工', '转人工', '投诉', '退款', '仅退款', '12315', '差评', '举报', '骗子', '起诉', '曝光'],
 };
 
 function ensureDir(dir) { fs.mkdirSync(dir, { recursive: true }); }

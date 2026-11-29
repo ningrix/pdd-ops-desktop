@@ -2084,7 +2084,8 @@ html[data-theme="light"] .side { background: transparent; box-shadow: none; }
 .pane.active { animation: pane-in 200ms var(--ease-decel); }
 #pane-browser.active,
 #pane-print.active,
-#pane-collect.active { animation: none; }
+#pane-collect.active,
+#pane-chat.active { animation: none; }
 @media (prefers-reduced-motion: reduce) {
   .pane.active { animation: none; }
 }
