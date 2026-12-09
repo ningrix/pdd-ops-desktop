@@ -56,10 +56,6 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
         <span>采集箱</span>
       </button>
-      <button class="nav-item" data-tab="collect">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-        <span>采集会话</span>
-      </button>
       <button class="nav-item" data-tab="finance">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
         <span>资金复盘</span>
@@ -167,6 +163,30 @@
       </div>
 
       <div class="pane" id="pane-pool">
+        <section class="collect-exp" id="collectExp">
+          <button class="collect-exp-head" id="btnCollectToggle" aria-expanded="false">
+            <span class="exp-badge">实验性</span>
+            <span class="collect-exp-title">采集会话</span>
+            <span class="collect-exp-sub">用买家账号读商品链接，采到的商品直接进采集箱</span>
+            <span class="spacer"></span>
+            <span class="collect-exp-chev" id="collectExpChev">展开</span>
+          </button>
+          <div class="collect-exp-body" id="collectExpBody" hidden>
+            <div class="cc-wrap">
+              <div class="cc-row">
+                <input type="text" id="collectInput"
+                       placeholder="粘贴拼多多商品链接，或直接填商品ID（如 777382886639）" />
+                <button class="btn primary cc-go" id="btnCollectApp">采集</button>
+              </div>
+              <div class="cc-status" id="collectStatus">粘贴链接后点「采集」，约 40 秒。采到的商品直接进采集箱。</div>
+              <div class="cc-result" id="collectResult"></div>
+              <div class="cc-foot">
+                <span class="btn link" id="btnNeedLogin">买家账号登录 / 换账号</span>
+              </div>
+            </div>
+            <div class="collect-view" id="collectView" style="display:none"></div>
+          </div>
+        </section>
         <div class="batch-bar" id="batchBar">
           <label class="chk"><input type="checkbox" id="poolAll" /> 全选</label>
           <span class="batch-count" id="poolSelCount">已选 0 个</span>
@@ -222,22 +242,6 @@
         </div>
       </div>
 
-      <div class="pane" id="pane-collect">
-        <div class="cc-wrap">
-          <div class="cc-row">
-            <input type="text" id="collectInput"
-                   placeholder="粘贴拼多多商品链接，或直接填商品ID（如 777382886639）" />
-            <button class="btn primary cc-go" id="btnCollectApp">采集</button>
-          </div>
-          <div class="cc-status" id="collectStatus">粘贴链接后点「采集」，约 40 秒。采到的商品直接进采集箱。</div>
-          <div class="cc-result" id="collectResult"></div>
-          <div class="cc-foot">
-            <span class="btn link" id="btnNeedLogin">买家账号登录 / 换账号</span>
-          </div>
-        </div>
-        <div class="collect-view" id="collectView" style="display:none"></div>
-      </div>
-
       <div class="pane" id="pane-finance">
         <div class="fin-bar">
           <span class="fin-title">资金复盘</span>
@@ -247,14 +251,12 @@
           <label class="mini-field">核对月份
             <select id="finMonth"></select>
           </label>
-          <button class="btn ghost" id="btnFinHide" title="隐藏或显示四张指标卡" aria-pressed="false">隐藏指标</button>
-          <button class="btn" id="btnFinOrders" title="读取近90天订单，按商品汇总贡献">商品贡献</button>
-          <button class="btn primary" id="btnFinCollect">采集全部店铺</button>
+          <button class="btn primary fx-refresh" id="btnFinCollect" title="重新读取资金、订单和运费补偿">刷新数据</button>
         </div>
 
         <div class="fin-body" id="finBody">
           <div class="fin-skeleton" id="finSkeleton" hidden>
-            <div class="sk-cards"><div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div></div>
+            <div class="sk-cards"><div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div><div class="sk-card"></div></div>
             <div class="sk-bar"></div>
             <div class="sk-rows"><div class="sk-row"></div><div class="sk-row"></div><div class="sk-row"></div><div class="sk-row"></div><div class="sk-row"></div></div>
           </div>
@@ -262,130 +264,118 @@
           <div class="big-empty" id="finEmpty">
             <div class="be-icon">¥</div>
             <p>还没有资金数据</p>
-            <p class="be-sub">点右上「采集全部店铺」，会依次打开每个店的资金中心和对账中心</p>
+            <p class="be-sub">点右上「刷新数据」，会读取资金汇总、订单和运费补偿；旧数据会先保留</p>
           </div>
 
           <div id="finContent" style="display:none">
-            <div class="fin-cards fin-cash-cards">
-              <div class="fin-card" data-metric="pending" role="button" tabindex="0" title="点开看每个店的明细和计算方式">
-                <div class="fc-label">未结算金额</div>
-                <div class="fc-value income" id="fcPending">—</div>
-                <div class="fc-sub" id="fcPendingSub">货款余额 − 可提现余额</div>
-              </div>
-              <div class="fin-card" data-metric="gross" role="button" tabindex="0" title="点开看每个店的明细和计算方式">
-                <div class="fc-label">本月毛利</div>
-                <div class="fc-value income" id="fcMonthGross">—</div>
-                <div class="fc-sub" id="fcMonthGrossSub">本月实收 − 拿货成本</div>
-              </div>
-              <div class="fin-card" data-metric="refund" role="button" tabindex="0" title="点开看每个店的明细和计算方式">
-                <div class="fc-label">待退货金额</div>
-                <div class="fc-value expense" id="fcPendingRefund">—</div>
-                <div class="fc-sub" id="fcPendingRefundSub">退货退款中 · 尚未退款</div>
-              </div>
-              <div class="fin-card" data-metric="cost" role="button" tabindex="0" title="点开看每个店的明细和计算方式">
-                <div class="fc-label">拿货成本</div>
-                <div class="fc-value expense" id="fcCostTotal">—</div>
-                <div class="fc-sub" id="fcCostTotalSub">累计进货总额</div>
-              </div>
-            </div>
+            <section class="fx-kpis">
+              <article class="fx-kpi fx-kpi-hero" data-metric="pending" role="button" tabindex="0" title="点开看每店明细和计算方式">
+                <div class="fx-kpi-head"><span class="fx-kpi-label">未结算金额</span><span class="fx-kpi-tag">待到账 − 在途退款</span></div>
+                <div class="fx-kpi-value"><div class="fx-kpi-number income" id="fcPending">—</div></div>
+                <div class="fx-kpi-foot" id="fcPendingSub">待到账 − 在途退货退款</div>
+              </article>
+              <article class="fx-kpi" data-metric="gross" role="button" tabindex="0" title="点开看每店明细和计算方式">
+                <div class="fx-kpi-head"><span class="fx-kpi-label">本月净毛利</span><span class="fx-kpi-tag">实收 − 成本 − 运费</span></div>
+                <div class="fx-kpi-value"><div class="fx-kpi-number income" id="fcMonthGross">—</div></div>
+                <div class="fx-kpi-foot" id="fcMonthGrossSub">本月实收 − 拿货成本 − 运费补偿</div>
+              </article>
+              <article class="fx-kpi" data-metric="refund" role="button" tabindex="0" title="点开看每店明细和计算方式">
+                <div class="fx-kpi-head"><span class="fx-kpi-label">在途退货退款</span><span class="fx-kpi-tag">尚未退款</span></div>
+                <div class="fx-kpi-value"><div class="fx-kpi-number expense" id="fcPendingRefund">—</div></div>
+                <div class="fx-kpi-foot" id="fcPendingRefundSub">退货退款中 · 尚未退款</div>
+              </article>
+              <article class="fx-kpi fx-kpi-quiet" data-metric="freight" role="button" tabindex="0" title="点开看服务费与已获补偿">
+                <div class="fx-kpi-head"><span class="fx-kpi-label">运费补偿净额</span><span class="fx-kpi-tag" id="fcFreightTag">服务费 − 已获补偿</span></div>
+                <div class="fx-kpi-value"><div class="fx-kpi-number expense" id="fcFreight">—</div></div>
+                <div class="fx-kpi-foot" id="fcFreightSub">负数表示平台净补偿</div>
+              </article>
+            </section>
 
-            <div class="fin-sec" id="finOrderSec" style="display:none">
-              <div class="fin-sec-h">
+            <section class="fx-mid">
+              <article class="fx-panel fx-daily">
+                <header>
+                  <div><h3>每日营业额</h3><p id="fxDailyDesc">去除未发货退款</p></div>
+                  <span class="fx-seg" id="fxDays">
+                    <button type="button" data-days="7">7天</button>
+                    <button type="button" data-days="30" class="on">30天</button>
+                    <button type="button" data-days="90">90天</button>
+                  </span>
+                </header>
+                <div class="fx-daily-chart" id="fxDailyChart"></div>
+                <div class="fx-daily-foot" id="fxDailyFoot"></div>
+              </article>
+              <aside class="fx-mid-side">
+                <article class="fx-panel">
+                  <header><h3>各店总销量</h3><p id="fxStoreDesc">本月 · 件</p></header>
+                  <div class="fx-bars" id="fxStoreChart"></div>
+                </article>
+                <article class="fx-panel">
+                  <header><h3>未结算构成</h3><p id="fxPendingDesc">待到账 / 抵扣退款</p></header>
+                  <div class="fx-donut" id="fxPendingChart"></div>
+                </article>
+              </aside>
+            </section>
+
+            <section class="fx-fold open" id="finOrderSec" style="display:none">
+              <button class="fx-fold-head" type="button" aria-expanded="true">
                 <span>商品贡献</span>
-                <span class="fin-sec-note" id="finOrderNote">近 90 天</span>
-              </div>
-              <div class="fin-fee-bar">
-            <label>平台费率 <input id="feePlatform" type="number" min="0" step="0.01" />%</label>
-            <label>推广 <input id="feePromo" type="number" min="0" step="0.01" /></label>
-            <label>快递 <input id="feeShip" type="number" min="0" step="0.01" /></label>
-            <label>包装 <input id="feePack" type="number" min="0" step="0.01" /></label>
-            <label title="每次退货产生的退回运费（含重发一次的成本）。只对已发货后退款的单计费，未发货退款不计">退货 <input id="feeReturnShip" type="number" min="0" step="0.01" /></label>
-            <label title="罚款、活动扣点、耗材等其他每单支出">其他 <input id="feeOther" type="number" min="0" step="0.01" /></label>
-                <span class="fin-fee-avg">每单扣费 <b id="feeAvg">—</b> <span id="feeDetail"></span></span>
-              </div>
-              <table class="fin-table">
-                <thead><tr>
-                  <th>商品</th><th>店铺</th><th class="r">销量</th><th class="r">退货率</th>
-                  <th class="r">实收</th><th class="r">拿货成本</th><th class="r">毛利</th>
-                  <th class="r">扣费后</th>
-                </tr></thead>
-                <tbody id="finOrderBody"></tbody>
-                <tbody id="finOrderOtherBody" style="display:none"></tbody>
-              </table>
-              <button class="fin-order-more" id="finOrderMore" style="display:none">展开其他商品</button>
-            </div>
+                <em id="finOrderNote">近 90 天</em>
+                <i class="fx-fold-chev"></i>
+              </button>
+              <div class="fx-fold-wrap"><div class="fx-fold-inner">
+                <div class="fx-filter-chip" id="finOrderFilter" hidden>
+                  <span>仅看 <b id="finOrderFilterName"></b></span>
+                  <button type="button" id="finOrderFilterClear">清除</button>
+                </div>
+                <div class="fin-fee-bar">
+                  <label>平台费率 <input id="feePlatform" type="number" min="0" step="0.01" />%</label>
+                  <label>推广 <input id="feePromo" type="number" min="0" step="0.01" /></label>
+                  <label>快递 <input id="feeShip" type="number" min="0" step="0.01" /></label>
+                  <label>包装 <input id="feePack" type="number" min="0" step="0.01" /></label>
+                  <label title="每次退货产生的退回运费（含重发一次的成本）。只对已发货后退款的单计费，未发货退款不计">退货 <input id="feeReturnShip" type="number" min="0" step="0.01" /></label>
+                  <label title="罚款、活动扣点、耗材等其他每单支出">其他 <input id="feeOther" type="number" min="0" step="0.01" /></label>
+                  <span class="fin-fee-avg">每单扣费 <b id="feeAvg">—</b> <span id="feeDetail"></span></span>
+                </div>
+                <table class="fin-table fx-order-table">
+                  <colgroup>
+                    <col class="fx-col-prod" /><col class="fx-col-store" /><col class="fx-col-qty" /><col class="fx-col-rate" />
+                    <col class="fx-col-money" /><col class="fx-col-cost" /><col class="fx-col-money" /><col class="fx-col-money" />
+                  </colgroup>
+                  <thead><tr>
+                    <th>商品</th><th>店铺</th><th class="r">销量</th><th class="r">退货率</th>
+                    <th class="r">实收</th><th class="r">拿货成本</th><th class="r">毛利</th>
+                    <th class="r">扣费后</th>
+                  </tr></thead>
+                  <tbody id="finOrderBody"></tbody>
+                  <tbody id="finOrderOtherBody" style="display:none"></tbody>
+                </table>
+                <button class="fin-order-more" id="finOrderMore" style="display:none">展开其他商品</button>
+              </div></div>
+            </section>
 
-            <div class="fin-sec" id="finCostSec">
-              <div class="fin-sec-h">
+            <section class="fx-fold" id="finCostSec">
+              <button class="fx-fold-head fx-fold-head-cost" type="button" aria-expanded="false">
                 <span>拿货成本</span>
-                <span class="fin-sec-note" id="finCostNote">按日总额记账，不在商品上分摊</span>
-              </div>
-              <div class="cost-add-bar">
-                <input type="date" id="costAddDate" />
-                <input type="number" id="costAddAmount" min="0" step="0.01" placeholder="当日进货金额（元）" />
-                <input type="text" id="costAddNote" placeholder="备注（可选）" />
-                <button class="btn primary" id="costAddBtn">记一笔</button>
-                <span class="cost-add-total">累计 <b id="costTotalInline">—</b></span>
-              </div>
-              <table class="fin-table" id="finCostTable">
-                <thead><tr>
-                  <th>日期</th><th class="r">金额（元）</th><th>备注</th><th class="rt-col-check"></th>
-                </tr></thead>
-                <tbody id="finCostBody"></tbody>
-              </table>
-            </div>
-
-            <div class="fin-sec">
-              <div class="fin-sec-h">分店铺</div>
-              <table class="fin-table">
-                <thead><tr>
-                  <th>店铺</th><th>账号</th>
-                  <th class="r">收入</th><th class="r">支出</th><th class="r">净收益</th>
-                  <th class="r">货款余额</th><th class="r">保证金</th>
-                </tr></thead>
-                <tbody id="finStoreBody"></tbody>
-              </table>
-            </div>
-
-            <div class="fin-sec" id="finDailySec" style="display:none">
-              <div class="fin-sec-h">
-                <span>日账单</span>
-                <span class="fin-sec-note" id="finDailyNote">点日期看逐笔</span>
-              </div>
-              <table class="fin-table">
-                <thead><tr>
-                  <th>店铺</th>
-                  <th>日期</th>
-                  <th class="r">收入</th><th class="r">支出</th><th class="r">净额</th>
-                  <th class="r">期初余额</th><th class="r">期末余额</th><th></th>
-                </tr></thead>
-                <tbody id="finDailyBody"></tbody>
-              </table>
-            </div>
-
-            <div class="fin-sec">
-              <div class="fin-sec-h">
-                <span>月度趋势</span>
-                <span class="fin-sec-note" id="finMonthNote"></span>
-              </div>
-              <table class="fin-table">
-                <thead><tr>
-                  <th>月份</th><th class="r">收入</th><th class="r">支出</th>
-                  <th class="r">净收益</th><th>占比</th>
-                </tr></thead>
-                <tbody id="finMonthBody"></tbody>
-              </table>
-            </div>
-
-            <div class="fin-sec" id="finCatSec" style="display:none">
-              <div class="fin-sec-h">资金去向</div>
-              <table class="fin-table">
-                <thead><tr>
-                  <th>类型</th><th class="r">金额</th><th class="r">笔数</th><th>占比</th>
-                </tr></thead>
-                <tbody id="finCatBody"></tbody>
-              </table>
-            </div>
+                <em id="finCostNote">按日总额记账，不在商品上分摊</em>
+                <b class="fx-fold-metric"><span id="finCostTotal">—</span><small id="finCostCount">0 笔</small></b>
+                <i class="fx-fold-chev"></i>
+              </button>
+              <div class="fx-fold-wrap"><div class="fx-fold-inner">
+                <div class="cost-add-bar">
+                  <input type="date" id="costAddDate" />
+                  <input type="number" id="costAddAmount" min="0" step="0.01" placeholder="当日进货金额（元）" />
+                  <input type="text" id="costAddNote" placeholder="备注（可选）" />
+                  <button class="btn primary" id="costAddBtn">记一笔</button>
+                  <span class="cost-add-total">累计 <b id="costTotalInline">—</b></span>
+                </div>
+                <table class="fin-table" id="finCostTable">
+                  <thead><tr>
+                    <th>日期</th><th class="r">金额（元）</th><th>备注</th><th class="rt-col-check"></th>
+                  </tr></thead>
+                  <tbody id="finCostBody"></tbody>
+                </table>
+              </div></div>
+            </section>
           </div>
         </div>
       </div>
@@ -416,7 +406,7 @@
           <div class="big-empty" id="returnEmpty">
             <div class="be-icon">↩</div>
             <p>还没有退货单</p>
-            <p class="be-sub">点「商品贡献」读取订单后，售后在途单与已完成退款会自动出现在这里</p>
+            <p class="be-sub">点「刷新数据」读取订单后，售后在途单与已完成退款会自动出现在这里</p>
           </div>
           <div id="finReturnSec" style="display:none">
             <table class="fin-table rt-table">

@@ -3,7 +3,7 @@
 > 本工作区的工程约定。**任何 agent 在动代码前必须读完。**
 > 与用户当次明示冲突时，以用户为准，事后回写本文档。
 >
-> 最后更新：2026-11-29 ｜ 对应应用版本：v0.5.7（智能客服 + 自动回复提速）
+> 最后更新：2026-12-09 ｜ 对应应用版本：v0.5.8
 
 **关于定位方式**：本文档一律用**函数名 / 选择器**指位置，不写行号。`main.js` 曾在六小时内从 635 行涨到 1096 行，行号第二天就会失效。
 
@@ -32,7 +32,7 @@
 2. 多文件时每个文件整体包 IIFE，只向 `window.UI` 挂一个对象。经典 script 共享同一全局词法环境，**重名 `const` 是解析期 SyntaxError，整个文件不执行**。末尾断言命名空间齐全。
 3. **`#pane-browser` 的任何祖先元素不得使用** `transform` / `filter` / `perspective` / `will-change` / `contain:paint` / `backdrop-filter`。这些会建立新的 containing block，`getBoundingClientRect()` 返回值随之变化，`setBounds()` 会把原生浏览器视图贴到错误位置。
    **允许用真 `backdrop-filter` 的位置只有** `.topbar` / `.side` / `.modal-mask` / `.log-panel` —— 它们是 `#pane-browser` 的兄弟节点。判断方法：从 `#pane-browser` 往上到 body 是 `.panes → .main → .layout → body`，这四层一律禁止；V2 玻璃主题的模糊也只加在上述四个兄弟节点上。
-   **切页动画也只给非原生 pane**：`.pane.active` 的 `pane-in`（translateY）必须在 `#pane-browser` / `#pane-print` / `#pane-collect` 上 `animation: none`，否则动画期间 `getBoundingClientRect()` 漂移，`setBounds()` 贴错。
+   **切页动画也只给非原生 pane**：`.pane.active` 的 `pane-in`（translateY）必须在 `#pane-browser` / `#pane-print` / `#pane-pool` / `#pane-chat` 上 `animation: none`，否则动画期间 `getBoundingClientRect()` 漂移，`setBounds()` 贴错。
    另：`main.js` 顶部已 `disableHardwareAcceleration()`，毛玻璃在软件渲染下又慢又脏。
 4. **原生视图可见性唯一由 `syncBounds()` 决定。** 目标是引入 `state.suspendDepth` 计数器，`>0` 时强制隐藏。当前实现靠 `withViewHidden()` 布尔挂起，`resize` 时会被绕过（见 §8）。
 5. **任何浮层不得覆盖 `#pane-browser` 的矩形**（toast / 下拉 / tooltip 都会被原生层遮住）。全局提示放顶栏。
@@ -94,6 +94,7 @@
 | `app/lib/pool.js` | 采集箱本地存储（增删查）；**读取时对 gallery 去重** | 可改 |
 | `app/lib/batch.js` | 批量队列（串行 + 间隔 + 失败分类 + 断点续跑） | 可改 |
 | `app/lib/orders.js` | 订单/售后接口注入脚本：`recentOrderList`（订单分页）、`afterSales/queryList`（售后单）。走 `window.__mms.fetch.sync` | 可改 |
+| `app/lib/freight.js` | 消费者体验提升计划采集：6 个月循环调 `order_insurance_list` / `compensation_list`，聚合服务费、已获补偿、每单记录 | 可改 |
 | `app/lib/cashier.js` | 资金中心注入脚本。**只能读 DOM 表格**：cashier 是独立域，接口带 Anti-Content 动态签名，回放无效 | 可改 |
 | `app/lib/finance-core.js` | 资金纯计算层：订单分页的终止/`orderSn` 去重/截断判定。零依赖，可离线断言（`work\test-finance.mjs`） | 可改 |
 | `app/lib/xlsx.js` | 极简 XLSX 生成器：零依赖、store 方式打 zip、inlineStr 存文本。只用于导出，不改任何已有数据 | 可改 |
@@ -103,7 +104,7 @@
 | `app/lib/inspect.js` | 商品检测·规则层（纯 Node 零依赖，不读图） | 可改 |
 | `app/lib/imgtool.js` | imgtool 的 Node 封装：spawn Python、下载图、失败分类 | 可改 |
 | `tools/imgtool/` | Python 图像工具包（超分/水印/图像检测），见下 | 可改 |
-| `app/renderer/index.html` | 界面结构（左侧导航：商品列表 / 采集箱 / 采集会话 / 资金复盘 / 店铺后台；左下日志/原始结果抽屉） | 可改，守 §1.1 |
+| `app/renderer/index.html` | 界面结构（左侧导航：商品列表 / 采集箱 / 资金复盘 / 售后 / 商品检测 / 智能客服 / 打单 / 店铺后台；采集会话已并入采集箱，标「实验性」；左下日志/原始结果抽屉） | 可改，守 §1.1 |
 | `app/renderer/style.css` | 样式（无框架、无预处理器） | 可改，守 §1.1 |
 | `app/renderer/app.js` | 界面逻辑（单文件，全局 `$` / `state`） | 可改，守 §1.1 |
 | `app/renderer/music.html` | 悬浮胶囊音乐播放器界面（独立无边框置顶窗口）。**不能改成 `#pane-print` 里的 HTML 浮层**：打单页是原生 `WebContentsView`，浮层必被盖住 | 可改 |
@@ -219,6 +220,10 @@
 | 退货率口径 | 实测 + 代码约定 | **退货率 = 退货事件单数 ÷ 成交单数**。分子按 `orderSn` 去重（`returnEvents`，一单只记一次，不得把「退款/在途/仅退款」三个计数器相加）；分母 = 全部订单 − 已取消。退货事件 = 退款成功 ∪ 在途退货退款 ∪ 仅退款 |
 | 退款对获利的影响 | 实测 + 代码约定 | 退款 / 在途退货 / 取消 **不计实收、不计销量、不计拿货成本**（货退回可回收）；**仅退款计拿货成本**（货损）；换货正常计入并单独计数 |
 | 账单平台费口径 | 实测 | 资金明细里的「技术服务费 / 其他服务」是真实扣费。但明细目前只覆盖账单里出现的日期（实测只有当天），**不能把 1 天的每单均值外推到 90 天**：账单日期内用账单均值，其余日期回退 `实收 × 0.6%` 估算，两者分别累加 |
+| 消费者体验提升计划接口 | 实测（2026-11-30，阿泽made/布丁） | 页面 `https://mms.pinduoduo.com/freight/return_freight?chanel=1033`。服务费 `POST /mms-gateway/rfreight/postpaid/order_insurance_list`，body `{pageSize,pageNumber,queryFeeStatusList:[1,2],clientType:1,createBeginTime,createEndTime}`，字段 `serviceAmountVO.value` / `feeStatusDesc`（待收费/收费成功）；补偿 `POST /mms-gateway/rfreight/postpaid/compensation_list`，body `{pageSize,pageNumber,statusList:[5],clientType:1,shippingBeginTime,shippingEndTime}`，字段 `amountVO.value` / `copy:"已补贴运费"`。两个接口都用页面 `__mms.fetch.sync('POST', path, body, {dataType:'json'})`，服务费接口单次跨度最多 1 个月，按 6 个月循环。实测 布丁 2026-11：服务费 123.04（待收费 28.62）、已获补偿 92.68；阿泽made：服务费 122.88、已获补偿 294.67 |
+| 资金复盘刷新 | 实测（2026-11-30） | 右上「刷新数据」手动触发，**进入资金页不再自动采集**；刷新时旧快照继续显示。流程：资金中心余额 → 对账中心月汇总 → 近 90 天订单+售后 → 近 6 个月运费补偿；已跳过日汇总/货款明细（withDetail/withDaily=false），3 店约 90 秒，3/3 成功。`商品贡献` 按钮已移除。拿货单价修改后 `renderFinance()` 重算四张指标卡与图表。 |
+| 资金页布局与每日营业额 | 实测（2026-12-03） | 四张指标卡同排（未结算 / 本月净毛利 / 在途退货退款 / 运费补偿），拿货成本总额与笔数并入其折叠胶囊头部；下方左「每日营业额」+ 右「各店总销量 / 未结算构成」；商品贡献默认展开、拿货成本默认收起，折叠动画用 `grid-template-rows: 0fr → 1fr`。**每日营业额 = 按 `orderTime` 归日的订单实付，剔除取消单与「未发货 + 退款」单**（近 30 天实测 39,935.58、近 7 天 5,687.44、近 90 天 64,348.07）；下方补客单价/件单价/每单件数/日均，并画日均参考线。**各店总销量 = 核对月份内成交件数，剔除退款成功与取消单**（2026-11 实测 34 件 / 34 单）；点击店铺行可按 `mallId` 筛选商品贡献，再点或「清除」恢复。 |
+| 资金页配色与字体 | 实现约定 | 作用域 `#pane-finance`：浅色模式白卡 + 中性描边 + 分层阴影，**不再用画布彩色光晕或卡片径向渐变**（浅色下会出色差/条带）；深色模式只有未结算主卡是深墨蓝。收益薄荷 `--fx-mint`、退款珊瑚 `--fx-coral`、运费琥珀 `--fx-amber`；数字用 `--font-num`、`tabular-nums`，正文用 `--font-ui`。商品贡献表 `table-layout: fixed`，数字列右对齐，单元格统一「主值 / 辅助值」两行。动效统一 520ms 自定义缓动，`prefers-reduced-motion` 下关闭；**不要给 `#pane-browser` 祖先加动画**（见 §1.1）。 |
 | 商品检测接口 | 实测（`main.js` 的 `risk:goodsCheck`） | 打开发起店 `/kit/freebie`，再 `POST /bordeaux/mms/gift/query_event_goods_list`，body `{page, size}`。返回 `goods_display_info_list`；`can_enroll_event === 0` 即「被判定」。字段：`goods_id` / `goods_name` / `hd_thumb_url` / `quantity` / `cant_enroll_reason` |
 | 商品检测结果落盘 | 实现约定 | **按店铺分包**：`app/userdata/risk/store-<mallId>.json` 每店一个商品包（含 `thumb` 图片地址），`index.json` 记 `lastRunAt` 与各店 `flaggedCount`。某店本次读失败时**保留旧包并标 `stale`**，不冲成空 |
 | 售后三窗口 | research/申诉文案管理_调研_2026-11-21.md | 驳回申请 **36h** 内自主处理（2025-04 售后服务规则更新）；平台介入退款成功后 **48h** 维权申诉（客服考试题+黑猫被拒案例多源佐证；场景差异未确认，以页面提示为准）；处罚申诉走**站内信申诉链接**。`appeal.js` 只覆盖窗口②，驳回文案是最大缺口 |
@@ -437,7 +442,7 @@ TriageRow {
 - `copyGoods` / `collectGoods` 改为**按 `goods_id` 精确认商品**（`goodsId` 参数），不再依赖列表下标；找不到就明确报错
 - 两个批量前置缺陷已清除，批量队列已启用
 - `refreshStatus()` 改为并发检测 + 状态缓存：单店 IPC 异常不再中断整轮；`refreshMalls` 重绘时灯不再闪回灰色；页面导航/加载期间不会把健康店铺误报成红色离线
-- 左侧导航收纳「商品列表/采集箱/采集会话/资金复盘/店铺后台」五个页签；顶栏只保留品牌和刷新/主题；原「显示浏览器」与「店铺后台」重复，已移除，店铺后台页签即控制原生视图
+- 左侧导航收纳「商品列表/采集箱/资金复盘/售后/商品检测/智能客服/打单/店铺后台」；采集会话并入采集箱并标「实验性」；顶栏只保留品牌和刷新/主题；原「显示浏览器」与「店铺后台」重复，已移除，店铺后台页签即控制原生视图
 - 顶栏右侧控件只保留刷新与主题；主题切换改为瞬时切换（不再做整页颜色过渡），只在主题按钮内做小圆圈扩散，避免软渲染下的割裂/白屏
 - 采集箱改为紧凑行（30px 缩略图、4px 行距、操作按钮单行），日志和原始结果一起收进左下角抽屉，`#log` / `#resultBox` 保留在 DOM 中供 agent 直接读取
 - 左侧栏宽度 248px；店铺后台 `WebContentsView` 默认 `MALL_ZOOM = 0.7`（每次 `did-finish-load` 重新应用，避免跨子域失效）
@@ -458,7 +463,7 @@ TriageRow {
 - **顶栏一体化（2026-11-26）**：顶栏与侧栏都退回页面画布（`background: transparent`，无模糊 / 无描边 / 无底色），顶栏控件只留图标、hover 才浮出浅底；主题按钮去掉文字收成 30×30
 - **主题圆展开（2026-11-26）**：切主题走 `document.startViewTransition`，以图标中心为圆心把新主题裁圆铺开（460ms）；`prefers-reduced-motion` 或不支持 View Transitions 时直接切。快照不改变布局，不影响原生视图 bounds
 - **登录二维码清晰度（2026-11-26）**：`applyMallZoom()` 按 URL 分流 —— 登录页 1.0（整数、不重采样），其它页仍 0.7；登录页额外注入 `canvas{image-rendering:crisp-edges}`。实测二维码背面 226px，显示 227 设备像素，1:1
-- **切页动画（2026-11-26）**：`.pane.active` 淡入 + 上浮 200ms；`#pane-browser` / `#pane-print` / `#pane-collect` 排除（原生视图祖先不能有 transform）
+- **切页动画（2026-11-26）**：`.pane.active` 淡入 + 上浮 200ms；`#pane-browser` / `#pane-print` / `#pane-pool` / `#pane-chat` 排除（原生视图祖先不能有 transform）
 - **日志抽屉重做（2026-11-26）**：从贴边通栏改成左下浮出的 18px 圆角卡（left/bottom 8px、宽 `side-w-16`），分段页签 + 计数 + 收起图标；dock 改为圆角胶囊。注意 `.log-dock` 的 `margin-top:auto` 不能丢，否则不会贴底
 - **数字滚动修复（2026-11-27）**：`setMoney` 的 rAF 在月份切换时被整页重渲染拖到 500ms 后才轮到，旧的 580ms 兜底定时器先把终值写死，所以「动画做了但没用」。现在 t0 在第一帧才记、兜底延到 1620ms 且只在「一帧都没跑」时落值、同目标重复渲染不打断动画、首次从 0 滚起。实测 1729→1612→1383→…→0，约 535ms
 - **指标卡可收起（2026-11-27）**：资金页 `#btnFinHide` 收起四张卡（`max-height/opacity` 过渡），状态存 `localStorage['pdd.hideFinCards']`
@@ -638,12 +643,19 @@ CSS 解析器会把紧跟的 `@keyframes` 当成它的前奏一起吞掉 —— 
 
 ---
 
-## 14. 资金指标的四个口径陷阱（2026-11-26 立）
+## 14. 资金指标的口径陷阱（2026-11-30 修订）
 
-**① 未结算 ≠ 订单总额，只算「已发货、待收货」。**
-已收货的订单平台已结算（钱进了可提现），算进来会把数字放大近一倍。
-实测对照：仅「已发货待收货」才与后台「订单管理 → 已发货」的未到账金额一致。
+**① 未结算 = 待到账 − 在途退货退款（可抵扣部分）。**
+待到账 = 已付款、未确认收货、未全额退款的订单 `orderAmount + platformDiscount`；已收货订单平台已结算，不算。
+在途退货退款只认售后类型含「退货」且 `afterSalesStatus` 还在途（mms 10/11，兼容 3/4/7/8/31），金额取 `refundAmount`；
+只有本来就在待到账里的订单才抵扣，已收货订单的退款动的是已结算余额，不能重复扣。
 **判据：阿泽高端made 那张卡应该是 0**（该店没有在途单），如果算出非零就是口径错了。
+
+**①-b 消费者体验提升计划（运费补偿）是两笔钱。**
+- 服务费：`/mms-gateway/rfreight/postpaid/order_insurance_list`，按发货订单收，`serviceAmountVO`（约 3.5 元/单），含待收费 + 收费成功。
+- 已获补偿：`/mms-gateway/rfreight/postpaid/compensation_list`，`statusList:[5]`「已补贴运费」，`amountVO` 是平台补给商家的钱。
+- 净额 = 服务费 − 已获补偿；正数是支出，负数是净收入。计入「本月净毛利」和商品贡献「扣费后」。
+- 入口 `https://mms.pinduoduo.com/freight/return_freight?chanel=1033`；页面接口用 `window.__mms.fetch.sync`（带 Anti-Content），服务费接口单次跨度最多 1 个月，按 6 个月循环。
 
 **② 货款账户页没有「待结算金额」这一项。**
 PC 版实测只有：货款账户（含可用余额）、营销账户、店铺保证金、活动保证金、资金限制中。
@@ -651,12 +663,12 @@ PC 版实测只有：货款账户（含可用余额）、营销账户、店铺�
 
 **③ `orderAmount` 是买家实付，不是商家实收。**
 字段关系：`orderAmount = goodsPrice − merchantDiscount − platformDiscount`（单位：分）。
-平台服务费、支付手续费还要再扣，所以「待到账」永远小于 `orderAmount` 合计。
+平台优惠券是平台出资，算「待到账」时要加回 `platformDiscount`；平台服务费、支付手续费还要再扣。
 
 **④ 按店铺聚合的行必须带店铺标识。**
 `computeContribution` 原来没往 row 里放 `mallName/mallId`，明细弹层只能显示「未知店铺」。
 凡是聚合到店铺维度的行，push 时都要带上这两个字段。
 
 **⑤ 指标只能有一处计算。**
-四张卡和明细弹层必须共用 `computeFinanceMetrics()`。分开算过一次，卡片 72 单 / 弹层 87 单，
+主卡、图表和明细弹层必须共用 `computeFinanceMetrics()`。分开算过一次，卡片 72 单 / 弹层 87 单，
 差 15 单，用户一眼就看出来了。

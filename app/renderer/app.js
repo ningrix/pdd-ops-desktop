@@ -202,10 +202,11 @@ function syncBounds() {
   let el = null;
   if ((state.tab === 'browser' || state.tab === 'print') && state.malls.length) {
     el = state.tab === 'print' ? ($('#pane-print') || $('#pane-browser')) : $('#pane-browser');
-  } else if (state.tab === 'collect') {
-    // 采集页的浏览器默认收起；只有点了「买家账号登录」才显示
+  } else if (state.tab === 'pool') {
+    // 采集会话已并进采集箱，默认收起；只有展开并点了「买家账号登录」才显示原生视图
     const cv = $('#collectView');
-    if (cv && cv.style.display !== 'none') el = cv;
+    const exp = $('#collectExpBody');
+    if (cv && exp && !exp.hidden && cv.style.display !== 'none') el = cv;
   } else if (state.tab === 'chat' && state.chatTab === 'workbench' && state.chatWebMode) {
     el = $('#chatWebSlot');
   }
@@ -254,10 +255,15 @@ function setTab(name) {
     window.pdd.navigate(MMS_HOME_URL).catch(() => {});
   }
   // 切换采集会话 / 店铺后台 视图
-  if (name === 'collect') {
-    window.pdd.collectorShow(true).catch(() => {});
-  } else if (prev === 'collect') {
+  if (prev === 'pool' && name !== 'pool') {
     window.pdd.collectorShow(false).catch(() => {});
+  }
+  if (name === 'pool') {
+    const cv = $('#collectView');
+    const exp = $('#collectExpBody');
+    if (cv && exp && !exp.hidden && cv.style.display !== 'none') {
+      window.pdd.collectorShow(true).catch(() => {});
+    }
   }
   if (name === 'chat') {
     setChatTab(state.chatTab || 'workbench');
@@ -265,14 +271,16 @@ function setTab(name) {
     window.pdd.chatShow(false).catch(() => {});
   }
   scheduleSync();
-  if (name === 'collect') setTimeout(scheduleSync, 300);
+  if (name === 'pool') setTimeout(scheduleSync, 80);
   // 离开售后页时把「再显示」的展开状态收回第一页：
   // 展开到 60 单时该 pane 有 1382 个节点（预算 1200），而且离开后留着也没人看。
   if (prev === 'returns' && name !== 'returns' && (state.returnsLimit || 0) > 30) {
     state.returnsLimit = 0;
     if (state.returns) renderReturns(state.returns);
   }
-  if (name === 'finance') setTimeout(maybeAutoCollectFinance, 800);
+  if (name === 'finance' && !state.orderData) setTimeout(() => {
+    if (!financeBusy && !orderBusy) collectOrderContribution({ silent: true });
+  }, 1200);
   if (name === 'goods') loadGoods();
   if (name === 'chat') {
     refreshChatStatus();
@@ -303,6 +311,28 @@ function initCollector() {
   const needLogin = $('#btnNeedLogin');
   const view = $('#collectView');
   if (!input || !btn) return;
+
+  // 采集会话是实验性功能，并进采集箱后默认收起
+  const expBody = $('#collectExpBody');
+  const expToggle = $('#btnCollectToggle');
+  const expChev = $('#collectExpChev');
+  if (expToggle && expBody) {
+    expToggle.addEventListener('click', () => {
+      const open = expBody.hidden;
+      expBody.hidden = !open;
+      expToggle.setAttribute('aria-expanded', String(open));
+      if (expChev) expChev.textContent = open ? '收起' : '展开';
+      if (!open) {
+        if (view) view.style.display = 'none';
+        if (needLogin) needLogin.textContent = '买家账号登录 / 换账号';
+        window.pdd.collectorShow(false).catch(() => {});
+      }
+      scheduleSync();
+      setTimeout(scheduleSync, 300);
+    });
+  }
+  const poolPane = $('#pane-pool');
+  if (poolPane) poolPane.addEventListener('scroll', () => scheduleSync(), { passive: true });
 
   const setStatus = (t, cls) => {
     if (!status) return;
@@ -1443,21 +1473,43 @@ function setMoney(el, value) {
 }
 
 /**
- * 资金四张卡的唯一计算入口。卡片与明细弹层都必须调这里，不许各算各的
+ * 资金五张卡的唯一计算入口。卡片与明细弹层都必须调这里，不许各算各的
  * （分开算过一次：卡片 72 单 / 弹层 87 单，差 15 单，用户一眼就看出来了）。
  *
  * 口径（AGENTS §14）：
- *   未结算   只算「已发货、待收货」。已收货的订单平台已结算，算进来会放大近一倍。
- *            判据：阿泽高端made 没有在途单，那张卡应该是 0。
- *   本月毛利 当月实收 − 当月拿货成本（单位：分）
- *   待退货   在途退货退款的订单实付合计
+ *   未结算   待到账（已付款未确认收货 + 平台券）− 在途退货退款（可抵扣部分）
+ *   本月净毛利 当月实收 − 当月拿货成本 − 运费补偿净额（服务费 − 已获补偿）
+ *   在途退货退款 售后类型含退货且 status 10/11（兼容 3/4/7/8/31）的退款金额
+ *   运费补偿净额 消费者体验提升计划服务费 − 已获运费补偿
  *   拿货成本 日总额账本累计
  */
+function activeReturnRefund(asList, orderAmount) {
+  // 只认「退货退款」且仍在途的售后；已完成/驳回/撤销/换货不算在途退款。
+  // mms 页面里 10=待消费者寄货、11=待商家确认收货；兼容开放平台的 3/4/7/8/31。
+  const ACTIVE = new Set([3, 4, 7, 8, 10, 11, 31]);
+  let sum = 0;
+  let n = 0;
+  const seen = new Set();
+  for (const a of (asList || [])) {
+    if (!a || !/退货/.test(String(a.typeName || ''))) continue;
+    if (!ACTIVE.has(Number(a.status))) continue;
+    const id = String(a.id || '');
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    const v = Number(a.refundAmount) || Number(orderAmount) || 0;
+    if (v > 0) { sum += v; n += 1; }
+  }
+  // 部分退款/多售后单时，最多扣到订单实付，不把未结算算成负数
+  return { sum: Math.min(Number(orderAmount) || 0, sum), count: n };
+}
+
 function computeFinanceMetrics(data, cur) {
   const out = {
-    pending: 0, pendingOrders: 0, pendingOk: false,
+    pending: 0, pendingOrders: 0, pendingOk: false, arriving: 0,
     monthRevenue: 0, monthCost: 0, monthGross: null, grossOk: false,
-    pendingRefund: 0, pendingRefundCount: 0,
+    pendingRefund: 0, pendingRefundCount: 0, pendingRefundOffset: 0,
+    freightService: 0, freightComp: 0, freightNet: 0, freightOk: false,
+    freightCount: 0, freightCompCount: 0, freightPending: 0,
     costTotal: 0, costCount: 0,
     // 每店明细：卡片与展开面板共用同一份，避免两处各算各的
     byStore: [],
@@ -1468,36 +1520,72 @@ function computeFinanceMetrics(data, cur) {
   const asMap = buildAfterSaleIndex(od);
   // 已移除的店铺不参与汇总，也不再出现在明细里（与页面表格一致）
   const stores = keepActiveStores(od.stores || []);
+  // 运费补偿在资金快照的 store 上，订单快照里没有；按 mallId 关联
+  const finByMall = new Map();
+  for (const fs of ((data && data.stores) || [])) {
+    if (fs && fs.mallId) finByMall.set(fs.mallId, fs);
+  }
+  // 订单读取失败时，资金/运费补偿仍要能显示：把只存在于资金快照的店补进来
+  const seenMall = new Set(stores.map((s) => s.mallId));
+  for (const fs of ((data && data.stores) || [])) {
+    if (!fs || !fs.mallId || seenMall.has(fs.mallId)) continue;
+    const active = keepActiveStores([{ mallId: fs.mallId, mallName: fs.mallName }]);
+    if (active.length) {
+      stores.push({ mallId: fs.mallId, mallName: fs.mallName, orders: [], afterSales: [], error: null });
+      seenMall.add(fs.mallId);
+    }
+  }
 
   for (const s of stores) {
     const row = {
       mallId: s.mallId || '',
       mallName: s.mallName || '未命名店铺',
-      pending: 0, pendingOrders: 0, pendingOk: false,
-      revenue: 0, cost: 0, gross: null, grossOk: false,
-      refund: 0, refundCount: 0,
+      pending: 0, arriving: 0, pendingOrders: 0, pendingOk: false,
+      revenue: 0, cost: 0, gross: null, grossOk: false, net: null,
+      refund: 0, refundCount: 0, refundOffset: 0,
+      freightService: 0, freightComp: 0, freightNet: 0, freightOk: false,
+      freightCount: 0, freightCompCount: 0, freightPending: 0,
     };
+
+    const finStore = finByMall.get(s.mallId);
+    const fm = finStore && finStore.freight && finStore.freight.months && finStore.freight.months[cur];
+    if (fm) {
+      row.freightService = Number(fm.serviceFee) || 0;
+      row.freightPending = Number(fm.servicePending) || 0;
+      row.freightComp = Number(fm.compensation) || 0;
+      row.freightNet = row.freightService - row.freightComp;
+      row.freightCount = Number(fm.serviceCount) || 0;
+      row.freightCompCount = Number(fm.compensationCount) || 0;
+      row.freightOk = true;
+    }
 
     for (const o of (s.orders || [])) {
       const amount = Number(o.orderAmount) || 0;
-
-      // ① 未结算：只认「已发货」且「待收货」
       const st = String(o.status || '');
-      if (!/退款|取消/.test(st) && /已发货/.test(st) && /待收货/.test(st)) {
-        row.pending += amount;
+      const refunded = /退款成功/.test(st);
+      const cancelled = /已取消/.test(st);
+      const received = /已收货/.test(st);
+
+      // ① 待到账：已付款、未确认收货、未全额退款；平台优惠券是平台出资，要加回
+      const inArriving = !refunded && !cancelled && !received;
+      if (inArriving) {
+        row.arriving += amount + (Number(o.platformDiscount) || 0);
         row.pendingOrders += 1;
-        row.pendingOk = true;
       }
 
-      // ②③ 从订单明细算，和商品贡献表同一套口径
-      const f = classifyOrder(o, asMap);
-      if (f.excluded) {
-        if (f.pendingReturn) {
-          row.refund += amount;
-          row.refundCount += 1;
-        }
-        continue;
+      // ② 在途退货退款：只扣还在途的退货退款金额，不扣已完成/驳回单
+      const ret = activeReturnRefund(asMap.get(o.orderSn) || [], amount);
+      if (ret.sum > 0) {
+        row.refund += ret.sum;
+        row.refundCount += 1;
+        // 只有本来就在「待到账」里的订单才能从待到账里抵扣；
+        // 已收货订单的退款动的是已结算余额，不能再从待到账里扣一次。
+        if (inArriving) row.refundOffset += ret.sum;
       }
+
+      // ③ 本月实收/成本：沿用商品贡献的排除口径
+      const f = classifyOrder(o, asMap);
+      if (f.excluded) continue;
       if (!o.orderTime) continue;
       if (localDateStr(new Date(Number(o.orderTime) * 1000)).slice(0, 7) !== cur) continue;
       row.revenue += amount;
@@ -1506,8 +1594,12 @@ function computeFinanceMetrics(data, cur) {
       row.grossOk = true;
     }
 
+    row.pendingOk = Array.isArray(s.orders) && !s.error;
+    row.pending = Math.max(0, row.arriving - row.refundOffset);
     row.gross = row.grossOk ? row.revenue - row.cost : null;
+    if (row.grossOk) row.net = row.gross - (row.freightOk ? row.freightNet : 0);
     out.byStore.push(row);
+    out.arriving += row.arriving;
     out.pending += row.pending;
     out.pendingOrders += row.pendingOrders;
     if (row.pendingOk) out.pendingOk = true;
@@ -1516,9 +1608,19 @@ function computeFinanceMetrics(data, cur) {
     if (row.grossOk) out.grossOk = true;
     out.pendingRefund += row.refund;
     out.pendingRefundCount += row.refundCount;
+    out.pendingRefundOffset += row.refundOffset;
+    out.freightService += row.freightService;
+    out.freightPending += row.freightPending || 0;
+    out.freightComp += row.freightComp;
+    out.freightNet += row.freightNet;
+    out.freightCount += row.freightCount;
+    out.freightCompCount += row.freightCompCount;
+    if (row.freightOk) out.freightOk = true;
   }
 
-  out.monthGross = out.grossOk ? out.monthRevenue - out.monthCost : null;
+  out.monthGross = out.grossOk
+    ? out.monthRevenue - out.monthCost - (out.freightOk ? out.freightNet : 0)
+    : null;
 
   // ④ 拿货成本
   out.costTotal = Number.isFinite(Number(state.costTotal))
@@ -1527,6 +1629,199 @@ function computeFinanceMetrics(data, cur) {
   out.costCount = (state.costs || []).length;
   return out;
 }
+
+let fxDays = 30;
+let finMallFilter = null;
+let finMallFilterName = '';
+
+function renderFxDashboard(cur, M) {
+  // 1) 每日营业额：去除「未发货退款」和取消单，按 orderTime 归日
+  const dailyBox = $('#fxDailyChart');
+  if (dailyBox) {
+    const n = Math.max(7, Math.min(90, Number(fxDays) || 30));
+    const map = new Map();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    for (let i = n - 1; i >= 0; i--) {
+      const d = new Date(today.getTime() - i * 86400000);
+      map.set(localDateStr(d), 0);
+    }
+    let units = 0;
+    let orderCount = 0;
+    for (const s of ((state.orderData && state.orderData.stores) || [])) {
+      for (const o of (s.orders || [])) {
+        const st = String(o.status || '');
+        if (/已取消/.test(st)) continue;
+        if (/未发货/.test(st) && /退款/.test(st)) continue;
+        if (!o.orderTime) continue;
+        const day = localDateStr(new Date(Number(o.orderTime) * 1000));
+        if (!map.has(day)) continue;
+        map.set(day, map.get(day) + (Number(o.orderAmount) || 0));
+        units += Number(o.quantity) || 0;
+        orderCount += 1;
+      }
+    }
+    const days = [...map.entries()].map(([date, value]) => ({ date, value }));
+    const max = Math.max(1, ...days.map((d) => d.value));
+    const total = days.reduce((s, d) => s + d.value, 0);
+    const avg = total / n;
+    const step = Math.max(1, Math.ceil(n / 6));
+    const avgPct = Math.max(0, Math.min(100, avg / max * 100));
+    dailyBox.innerHTML = '<div class="fx-daily-bars">' + days.map((d, i) => {
+      const h = Math.max(2, Math.round(d.value / max * 100));
+      const label = (i % step === 0 || i === days.length - 1) ? d.date.slice(5) : '';
+      const delay = Math.min(i, 24) * 14;
+      return '<div class="fx-day" style="--d:' + delay + 'ms" title="' + esc(d.date) + ' 营业额 ' + fmtYuan(d.value) + '">'
+        + '<i style="--h:' + h + '%"></i><span>' + label + '</span></div>';
+    }).join('')
+      + '<div class="fx-daily-avg" style="bottom:' + avgPct.toFixed(1) + '%"><span>日均 ' + fmtYuan(avg) + '</span></div>'
+      + '</div>';
+    const desc = $('#fxDailyDesc');
+    if (desc) desc.textContent = '近 ' + n + ' 天 · 合计 ' + fmtYuan(total) + ' · 去除未发货退款';
+    const foot = $('#fxDailyFoot');
+    if (foot) {
+      const aov = orderCount ? total / orderCount : null;
+      const unitPrice = units ? total / units : null;
+      const perOrder = orderCount ? units / orderCount : null;
+      foot.innerHTML = [
+        { v: aov == null ? '—' : fmtYuan(aov), k: '客单价' },
+        { v: unitPrice == null ? '—' : fmtYuan(unitPrice), k: '件单价' },
+        { v: perOrder == null ? '—' : perOrder.toFixed(2), k: '每单件数' },
+        { v: fmtYuan(avg), k: '日均营业额' },
+      ].map((x) => '<span><b>' + x.v + '</b><em>' + x.k + '</em></span>').join('');
+    }
+    document.querySelectorAll('#fxDays button').forEach((b) => {
+      b.classList.toggle('on', Number(b.dataset.days) === n);
+    });
+  }
+
+  // 2) 各店总销量：按核对月份统计成交件数，剔除取消与退款成功
+  const storeBox = $('#fxStoreChart');
+  if (storeBox) {
+    const rows = ((state.orderData && state.orderData.stores) || []).map((s) => {
+      let qty = 0;
+      let orders = 0;
+      for (const o of (s.orders || [])) {
+        const st = String(o.status || '');
+        if (/已取消/.test(st) || /退款成功/.test(st)) continue;
+        if (!o.orderTime) continue;
+        if (localDateStr(new Date(Number(o.orderTime) * 1000)).slice(0, 7) !== cur) continue;
+        qty += Number(o.quantity) || 0;
+        orders += 1;
+      }
+      return { mallId: s.mallId, name: s.mallName || '未命名', value: qty, orders };
+    }).sort((a, b) => b.value - a.value)
+      .slice(0, 6);
+    const totalQty = rows.reduce((n, r) => n + r.value, 0);
+    const totalOrders = rows.reduce((n, r) => n + r.orders, 0);
+    const max = Math.max(1, ...rows.map((r) => r.value));
+    storeBox.innerHTML = rows.length ? rows.map((r, i) => {
+      const pct = r.value > 0 ? Math.max(2, Math.round(r.value / max * 100)) : 0;
+      const active = finMallFilter && String(finMallFilter) === String(r.mallId) ? ' active' : '';
+      return '<button type="button" class="fx-bar-row fx-vol-row' + active + '" style="--i:' + i + '"'
+        + ' data-mall-id="' + esc(r.mallId || '') + '" data-mall-name="' + esc(r.name) + '"'
+        + ' title="点一下只看该店商品，再点取消">'
+        + '<span class="fx-bar-name">' + esc(r.name)
+        + '<small>' + r.orders + ' 单</small></span>'
+        + '<span class="fx-bar-amount volume"><b>' + r.value + '</b> 件</span>'
+        + '<span class="fx-bar-track"><i class="v' + (i % 6) + '" style="--w:' + pct + '%"></i></span>'
+        + '</button>';
+    }).join('') : '<div class="fx-empty">本月还没有成交</div>';
+    const storeDesc = $('#fxStoreDesc');
+    if (storeDesc) {
+      storeDesc.textContent = rows.length
+        ? (cur + ' · 合计 ' + totalQty + ' 件 / ' + totalOrders + ' 单 · 剔除退款/取消')
+        : (cur + ' · 暂无成交');
+    }
+    if (finMallFilter && !rows.some((r) => String(r.mallId) === String(finMallFilter))) {
+      finMallFilter = null;
+      finMallFilterName = '';
+    }
+    syncFinMallFilter();
+  }
+
+  // 3) 未结算构成：待到账 vs 可抵扣在途退款
+  const donut = $('#fxPendingChart');
+  const donutTotal = Math.max(0, M.arriving);
+  const donutOffset = Math.max(0, Math.min(M.pendingRefundOffset, donutTotal));
+  const donutPending = Math.max(0, donutTotal - donutOffset);
+  const donutPct = donutTotal ? Math.round(donutOffset / donutTotal * 100) : 0;
+  if (donut) {
+    const grad = donutTotal
+      ? 'conic-gradient(var(--fx-donut-offset) 0 ' + donutPct + '%, var(--fx-donut-base) ' + donutPct + '% 100%)'
+      : 'conic-gradient(rgba(125,138,163,.25) 0 100%)';
+    donut.innerHTML = '<div class="fx-donut-ring" style="background:' + grad + '">'
+      + '<div class="fx-donut-hole"><b>' + (M.pendingOk ? fmtYuan(donutPending) : '—') + '</b><span>未结算</span></div></div>'
+      + '<div class="fx-legend"><span><i class="blue"></i>待到账 <b>' + fmtYuan(donutTotal) + '</b></span>'
+      + '<span><i class="red"></i>可抵扣退款 <b>' + fmtYuan(donutOffset) + '</b></span></div>';
+  }
+  const pendingDesc = $('#fxPendingDesc');
+  if (pendingDesc) pendingDesc.textContent = M.pendingOk ? (M.pendingOrders + ' 单待到账 · ' + donutPct + '% 被退款抵扣') : '读取订单后显示';
+}
+
+function updateFinanceMonthSelect(data) {
+  const sel = $('#finMonth');
+  if (!sel) return;
+  const curVal = sel.value || (data && data.month) || '';
+  const months = Object.values(((data && data.aggregate && data.aggregate.months) || {}))
+    .sort((a, b) => (a.month < b.month ? 1 : -1));
+  sel.innerHTML = '';
+  for (const m of months) {
+    const o = document.createElement('option');
+    o.value = m.month;
+    o.textContent = m.month;
+    sel.appendChild(o);
+  }
+  if (months.some((m) => m.month === curVal)) sel.value = curVal;
+  else if (months.length) sel.value = months[0].month;
+}
+
+$('#fxDays') && $('#fxDays').addEventListener('click', (e) => {
+  const b = e.target && e.target.closest ? e.target.closest('button[data-days]') : null;
+  if (!b) return;
+  fxDays = Number(b.dataset.days) || 30;
+  if (state.finLast) renderFxDashboard(state.finLast.cur, state.finLast.M);
+});
+
+function syncFinMallFilter() {
+  const chip = $('#finOrderFilter');
+  const on = !!finMallFilter;
+  if (chip) chip.hidden = !on;
+  if (on && $('#finOrderFilterName')) $('#finOrderFilterName').textContent = finMallFilterName || '该店';
+}
+
+function applyFinMallFilter(id, name) {
+  if (id && String(finMallFilter) === String(id)) {
+    finMallFilter = null;
+    finMallFilterName = '';
+  } else {
+    finMallFilter = id || null;
+    finMallFilterName = name || '';
+  }
+  document.querySelectorAll('#fxStoreChart .fx-vol-row').forEach((row) => {
+    row.classList.toggle('active', !!finMallFilter && String(row.dataset.mallId) === String(finMallFilter));
+  });
+  syncFinMallFilter();
+  if (state.orderData) renderOrderContribution(state.orderData);
+  if (finMallFilter) {
+    const sec = $('#finOrderSec');
+    if (sec) {
+      if (!sec.classList.contains('open')) {
+        sec.classList.add('open');
+        const head = sec.querySelector('.fx-fold-head');
+        if (head) head.setAttribute('aria-expanded', 'true');
+      }
+      try { sec.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) { /* ignore */ }
+    }
+  }
+}
+
+$('#fxStoreChart') && $('#fxStoreChart').addEventListener('click', (e) => {
+  const row = e.target && e.target.closest ? e.target.closest('[data-mall-id]') : null;
+  if (!row) return;
+  applyFinMallFilter(row.dataset.mallId, row.dataset.mallName);
+});
+$('#finOrderFilterClear') && $('#finOrderFilterClear').addEventListener('click', () => applyFinMallFilter(null, ''));
 
 function renderFinance(data, month) {
   const body = $('#finBody');
@@ -1545,28 +1840,7 @@ function renderFinance(data, month) {
   empty.style.display = 'none';
   content.style.display = 'block';
 
-  const agg = data.aggregate || {};
-  const cur = month || data.month;
-
-  // 选月份：优先用当前月的分店汇总
-  let inc = 0, exp = 0, profit = 0;
-  if (cur === data.month) {
-    inc = agg.income || 0; exp = agg.expense || 0; profit = agg.profit || 0;
-  } else {
-    const mm = (agg.months || {})[cur] || {};
-    inc = mm.income || 0; exp = mm.expense || 0; profit = mm.profit || 0;
-  }
-
-  // 四张卡：待到账 / 本月毛利 / 待退货金额 / 拿货成本（累计）
-  const today = localDateStr(new Date());
-  const cashDailyRows = [];
-  for (const s of (data.stores || [])) {
-    for (const d of (s.daily || [])) {
-      if (d && d.date) cashDailyRows.push({ date: String(d.date).slice(0, 10), income: d.income || 0 });
-    }
-  }
-  cashDailyRows.sort((a, b) => b.date.localeCompare(a.date));
-  const lastCashDaily = cashDailyRows[0] || null;
+  const cur = month || ($('#finMonth') && $('#finMonth').value) || data.month;
 
   // 四张卡统一从 computeFinanceMetrics 取数（唯一计算入口）
   const M = computeFinanceMetrics(data, cur);
@@ -1574,212 +1848,46 @@ function renderFinance(data, month) {
   state.finLast = { data, cur, M };
 
   setMoney($('#fcPending'), M.pendingOk ? M.pending : null);
+  $('#fcPending').className = 'fx-kpi-number ' + (M.pendingOk && M.pending < 0 ? 'expense' : 'income');
   $('#fcPendingSub').textContent = M.pendingOk
-    ? (M.pendingOrders + ' 单在途 · 按订单估算')
+    ? ('待到账 ' + fmtYuan(M.arriving) + ' − 在途退款(抵扣) ' + fmtYuan(M.pendingRefundOffset))
     : '读取订单后显示';
 
   setMoney($('#fcMonthGross'), M.monthGross);
-  $('#fcMonthGross').className = 'fc-value ' + (M.monthGross !== null && M.monthGross < 0 ? 'expense' : 'income');
+  $('#fcMonthGross').className = 'fx-kpi-number ' + (M.monthGross !== null && M.monthGross < 0 ? 'expense' : 'income');
+  const grossMargin = M.grossOk && M.monthRevenue > 0 ? (M.monthGross / M.monthRevenue * 100).toFixed(1) + '%' : null;
   $('#fcMonthGrossSub').textContent = M.grossOk
-    ? ('实收 ' + fmtYuan(M.monthRevenue) + ' − 成本 ' + fmtYuan(M.monthCost))
+    ? ('实收 ' + fmtYuan(M.monthRevenue) + ' − 成本 ' + fmtYuan(M.monthCost)
+      + (M.freightOk ? (' − 运费补偿 ' + fmtYuan(M.freightNet)) : ' · 运费补偿未采集')
+      + (grossMargin ? (' · 净利率 ' + grossMargin) : ''))
     : '需要订单与商品成本';
 
   setMoney($('#fcPendingRefund'), M.pendingRefund);
+  const refundPct = M.monthRevenue > 0 ? (M.pendingRefund / M.monthRevenue * 100).toFixed(1) + '%' : null;
   $('#fcPendingRefundSub').textContent = M.pendingRefundCount
-    ? (M.pendingRefundCount + ' 单退货退款中')
-    : '当前没有在途退货';
+    ? (M.pendingRefundCount + ' 单在途'
+      + (refundPct ? ' · 占实收 ' + refundPct : '')
+      + (M.pendingRefundOffset !== M.pendingRefund ? (' · 可抵扣 ' + fmtYuan(M.pendingRefundOffset)) : ''))
+    : '当前没有在途退货退款';
 
-  setMoney($('#fcCostTotal'), M.costTotal);
-  $('#fcCostTotalSub').textContent = M.costCount + ' 笔 · 累计进货';
+  setMoney($('#fcFreight'), M.freightOk ? M.freightNet : null);
+  $('#fcFreight').className = 'fx-kpi-number ' + (M.freightOk && M.freightNet < 0 ? 'income' : 'expense');
+  if ($('#fcFreightTag')) {
+    $('#fcFreightTag').textContent = M.freightOk && M.freightNet < 0 ? '平台净补偿' : '服务费 − 已获补偿';
+  }
+  $('#fcFreightSub').textContent = M.freightOk
+    ? ('服务费 ' + fmtYuan(M.freightService)
+      + (M.freightPending ? ('（待收费 ' + fmtYuan(M.freightPending) + '）') : '')
+      + ' − 已获补偿 ' + fmtYuan(M.freightComp) + '（' + M.freightCompCount + ' 单）')
+    : '采集后显示';
+
+  setMoney($('#finCostTotal'), M.costTotal);
+  if ($('#finCostCount')) $('#finCostCount').textContent = M.costCount + ' 笔';
+  if ($('#finCostNote')) $('#finCostNote').textContent = '按日总额记账 · 在商品贡献里按单价分摊';
 
   renderCostBlock();
-
-  // 分店铺
-  const sb = $('#finStoreBody');
-  sb.innerHTML = '';
-  for (const s of data.stores) {
-    const m = (s.months || []).find((x) => x.month === cur);
-    const tr = document.createElement('tr');
-    if (s.error) {
-      tr.innerHTML = '<td>' + esc(s.mallName) + '</td><td colspan="7" style="color:#ef5b5b">' + esc(s.error) + '</td>';
-    } else {
-      tr.innerHTML =
-        '<td>' + esc(s.mallName) + '</td>' +
-        '<td style="color:#7d8aa3">' + esc(s.account || '—') + '</td>' +
-        '<td class="r income">' + fmtYuan(m ? m.income : null) + '</td>' +
-        '<td class="r expense">' + fmtYuan(m ? m.expense : null) + '</td>' +
-        '<td class="r ' + ((m && m.profit >= 0) ? 'income' : 'expense') + '">' + fmtYuan(m ? m.profit : null) + '</td>' +
-        '<td class="r">' + (s.balance ? fmtYuan((s.balance.cash || 0) + (s.balance.market || 0)) : '—') + '</td>' +
-        '<td class="r">' + (s.balance ? fmtYuan(s.balance.deposit) : '—') + '</td>';
-    }
-    sb.appendChild(tr);
-  }
-
-  // 日账单（核心视图：逐日收支与余额，点行展开当日逐笔分类）
-  const dsec = $('#finDailySec');
-  const db = $('#finDailyBody');
-  const dnote = $('#finDailyNote');
-  const dailyRows = [];
-  for (const s of data.stores) {
-    for (const day of (Array.isArray(s.days) ? s.days : [])) dailyRows.push({ mall: s.mallName, day });
-  }
-  if (dailyRows.length) {
-    dsec.style.display = 'block';
-    db.innerHTML = '';
-    // 日期倒序（同日保持店铺顺序）
-    dailyRows.sort((a, b) => (a.day.date < b.day.date ? 1 : -1));
-    for (const { mall, day } of dailyRows) {
-      let inc = 0, exp = 0, n = 0;
-      for (const row of (day.rows || [])) {
-        const amt = row.amount || 0;
-        if (amt >= 0) inc += amt; else exp += amt;
-        n += 1;
-      }
-      const net = inc + exp;
-      const tr = document.createElement('tr');
-      tr.className = 'fin-day-hd';
-      tr.innerHTML =
-        '<td style="color:#7d8aa3">' + esc(mall) + '</td>' +
-        '<td>' + esc(day.date || '') + '</td>' +
-        '<td class="r income">' + fmtYuan(inc) + '</td>' +
-        '<td class="r expense">' + fmtYuan(exp) + '</td>' +
-        '<td class="r ' + (net >= 0 ? 'income' : 'expense') + '">' + fmtYuan(net) + '</td>' +
-        '<td class="r">' + fmtYuan(day.beginBalance) + '</td>' +
-        '<td class="r">' + fmtYuan(day.endBalance) + '</td>' +
-        '<td class="r fin-day-caret">▸ ' + n + ' 笔</td>';
-      // 展开明细行（整行点击切换）
-      const sub = document.createElement('tr');
-      sub.className = 'fin-day-sub';
-      sub.style.display = 'none';
-      const subTd = document.createElement('td');
-      subTd.colSpan = 8;
-      const rows = day.rows || [];
-      if (rows.length) {
-        let html = '<table class="fin-table fin-day-detail"><thead><tr>' +
-          '<th>入账时间</th><th>商户订单号</th><th>类型</th>' +
-          '<th class="r">金额</th><th>备注</th></tr></thead><tbody>';
-        for (const r of rows) {
-          const dot = '<span class="cat-dot" style="background:' + (r.color || '#b0b8c8') + '"></span>';
-          html +=
-            '<tr><td>' + esc(r.time || '') + '</td>' +
-            '<td>' + esc(r.orderSn || '') + '</td>' +
-            '<td>' + dot + '<span class="cat-name">' + esc(r.label || r.bizType || '—') + '</span></td>' +
-            '<td class="r ' + ((r.amount || 0) >= 0 ? 'income' : 'expense') + '">' + fmtYuan(r.amount) + '</td>' +
-            '<td style="color:#7d8aa3">' + esc(r.remark || '—') + '</td></tr>';
-        }
-        html += '</tbody></table>';
-        subTd.innerHTML = html;
-      } else {
-        subTd.innerHTML = '<div style="color:#7d8aa3;padding:4px 2px">无明细</div>';
-      }
-      sub.appendChild(subTd);
-      tr.addEventListener('click', () => {
-        const open = sub.style.display === 'none';
-        sub.style.display = open ? '' : 'none';
-        const c = tr.querySelector('.fin-day-caret');
-        if (c) c.textContent = (open ? '▾ ' : '▸ ') + n + ' 笔';
-      });
-      db.appendChild(tr);
-      db.appendChild(sub);
-    }
-  } else {
-    dsec.style.display = 'none';
-  }
-
-  // 月度趋势：优先由日账单逐笔派生（日账单优先原则），缺失时回退月度汇总
-  const mb = $('#finMonthBody');
-  mb.innerHTML = '';
-  const mnote = $('#finMonthNote');
-  const aggMonths = Object.values(agg.months || {}).sort((a, b) => (a.month < b.month ? 1 : -1));
-  let months = aggMonths.slice(0, 12);
-  if (dailyRows.length) {
-    const byMon = new Map();
-    for (const { day } of dailyRows) {
-      for (const row of (day.rows || [])) {
-        const ym = String(row.time || day.date || '').slice(0, 7);
-        if (!ym) continue;
-        if (!byMon.has(ym)) byMon.set(ym, { month: ym, income: 0, expense: 0, profit: 0 });
-        const b = byMon.get(ym);
-        const amt = row.amount || 0;
-        if (amt >= 0) b.income += amt; else b.expense += amt;
-      }
-    }
-    months = [...byMon.values()].sort((a, b) => (a.month < b.month ? 1 : -1));
-    for (const m of months) m.profit = m.income + m.expense;
-    mnote.textContent = '近 30 天';
-  } else {
-    mnote.textContent = '来自月度汇总';
-  }
-  const maxAbs = Math.max(1, ...months.map((m) => Math.abs(m.income || 0)));
-  for (const m of months) {
-    const pct = Math.round((Math.abs(m.income || 0) / maxAbs) * 100);
-    const tr = document.createElement('tr');
-    tr.innerHTML =
-      '<td>' + esc(m.month) + '</td>' +
-      '<td class="r income">' + fmtYuan(m.income) + '</td>' +
-      '<td class="r expense">' + fmtYuan(m.expense) + '</td>' +
-      '<td class="r ' + ((m.profit || 0) >= 0 ? 'income' : 'expense') + '">' + fmtYuan(m.profit) + '</td>' +
-      '<td><span class="fin-bar-pct" style="width:' + pct + 'px"></span>' + pct + '%</td>';
-    mb.appendChild(tr);
-  }
-
-  // 资金去向（有明细才显示）——按 main.js 已归类的 group 汇总，与日账单同一套分类
-  const catSec = $('#finCatSec');
-  const allCats = [];
-  for (const s of data.stores) {
-    if (Array.isArray(s.days)) {
-      for (const day of s.days) for (const row of (day.rows || [])) allCats.push(row);
-    } else if (Array.isArray(s.detail)) {
-      // 旧数据兜底：按业务描述 code 猜分组
-      for (const d of s.detail) {
-        const parts = String(d.desc || '').split('|');
-        const code = (parts[0] || '').trim();
-        const name = (parts[1] || '').trim() || d.bizType || '其他';
-        allCats.push({ code, group: code ? name.split('-')[0] : '其他', color: '#b0b8c8', amount: d.amount });
-      }
-    }
-  }
-  if (allCats.length) {
-    const buckets = new Map();
-    for (const d of allCats) {
-      const key = d.group || '其他';
-      if (!buckets.has(key)) buckets.set(key, { name: key, amount: 0, count: 0, color: d.color || '#b0b8c8' });
-      const b = buckets.get(key);
-      b.amount += d.amount || 0;
-      b.count += 1;
-    }
-    const arr = [...buckets.values()].sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount));
-    const totalAbs = Math.max(1, arr.reduce((s, x) => s + Math.abs(x.amount), 0));
-    const cb = $('#finCatBody');
-    cb.innerHTML = '';
-    for (const c of arr) {
-      const pct = Math.round((Math.abs(c.amount) / totalAbs) * 100);
-      const tr = document.createElement('tr');
-      const dot = '<span class="cat-dot" style="background:' + c.color + '"></span>';
-      tr.innerHTML =
-        '<td>' + dot + '<span class="cat-name">' + esc(c.name) + '</span></td>' +
-        '<td class="r ' + (c.amount >= 0 ? 'income' : 'expense') + '">' + fmtYuan(c.amount) + '</td>' +
-        '<td class="r">' + c.count + '</td>' +
-        '<td><span class="fin-bar-pct" style="width:' + pct + 'px"></span>' + pct + '%</td>';
-      cb.appendChild(tr);
-    }
-    catSec.style.display = 'block';
-  } else {
-    catSec.style.display = 'none';
-  }
-
-  // 月份下拉
-  const sel = $('#finMonth');
-  const curVal = sel.value || data.month;
-  sel.innerHTML = '';
-  for (const m of aggMonths) {
-    const o = document.createElement('option');
-    o.value = m.month;
-    o.textContent = m.month;
-    sel.appendChild(o);
-  }
-  if (aggMonths.some((m) => m.month === curVal)) sel.value = curVal;
-  else if (aggMonths.length) sel.value = aggMonths[0].month;
+  renderFxDashboard(cur, M);
+  updateFinanceMonthSelect(data);
 }
 
 let financeBusy = false;
@@ -1791,9 +1899,9 @@ let financeBusy = false;
 
 const METRIC_TITLE = {
   pending: '未结算金额',
-  gross: '本月毛利',
-  refund: '待退货金额',
-  cost: '拿货成本（累计）',
+  gross: '本月净毛利',
+  refund: '在途退货退款',
+  freight: '运费补偿净额',
 };
 
 let metricOpen = null;        // { key, card }
@@ -1830,41 +1938,47 @@ function metricTableHtml(key, src) {
   }
 
   if (!rows.length) {
-    return '<div class="metric-empty">还没有订单数据。先点右上「商品贡献」读取近 90 天订单。</div>';
+    return '<div class="metric-empty">还没有订单数据。点右上「刷新数据」会自动读取资金、订单和运费补偿。</div>';
   }
 
   let head = '';
   let body = '';
   if (key === 'pending') {
-    head = '<tr><th>店铺</th><th class="r">未结算</th><th class="r">在途单数</th></tr>';
+    head = '<tr><th>店铺</th><th class="r">待到账</th><th class="r">在途退款(抵扣)</th><th class="r">未结算</th></tr>';
     for (const r of rows) {
       body += '<tr><td>' + esc(r.mallName) + '</td>'
-        + '<td class="r">' + (r.pendingOk ? fmtYuan(r.pending) : '—') + '</td>'
-        + '<td class="r">' + (r.pendingOk ? r.pendingOrders + ' 单' : '—') + '</td></tr>';
+        + '<td class="r">' + (r.pendingOk ? fmtYuan(r.arriving) : '—') + '</td>'
+        + '<td class="r expense">' + (r.pendingOk ? fmtYuan(r.refundOffset) : '—') + '</td>'
+        + '<td class="r">' + (r.pendingOk ? fmtYuan(r.pending) : '—') + '</td></tr>';
     }
     if (M) {
       body += '<tr class="metric-total"><td>合计</td>'
-        + '<td class="r">' + (M.pendingOk ? fmtYuan(M.pending) : '—') + '</td>'
-        + '<td class="r">' + (M.pendingOk ? M.pendingOrders + ' 单' : '—') + '</td></tr>';
+        + '<td class="r">' + (M.pendingOk ? fmtYuan(M.arriving) : '—') + '</td>'
+        + '<td class="r expense">' + (M.pendingOk ? fmtYuan(M.pendingRefundOffset) : '—') + '</td>'
+        + '<td class="r">' + (M.pendingOk ? fmtYuan(M.pending) : '—') + '</td></tr>';
     }
   } else if (key === 'gross') {
-    head = '<tr><th>店铺</th><th class="r">实收</th><th class="r">拿货成本</th><th class="r">毛利</th></tr>';
+    head = '<tr><th>店铺</th><th class="r">实收</th><th class="r">拿货成本</th><th class="r">运费补偿</th><th class="r">净毛利</th></tr>';
     for (const r of rows) {
       body += '<tr><td>' + esc(r.mallName) + '</td>'
         + '<td class="r">' + (r.grossOk ? fmtYuan(r.revenue) : '—') + '</td>'
         + '<td class="r">' + (r.grossOk ? fmtYuan(r.cost) : '—') + '</td>'
-        + '<td class="r ' + (r.gross != null && r.gross < 0 ? 'expense' : 'income') + '">'
-        + (r.grossOk ? fmtYuan(r.gross) : '—') + '</td></tr>';
+        + '<td class="r ' + (r.freightOk && r.freightNet < 0 ? 'income' : 'expense') + '">'
+        + (r.freightOk ? fmtYuan(r.freightNet) : '—') + '</td>'
+        + '<td class="r ' + (r.net != null && r.net < 0 ? 'expense' : 'income') + '">'
+        + (r.grossOk ? fmtYuan(r.net) : '—') + '</td></tr>';
     }
     if (M) {
       body += '<tr class="metric-total"><td>合计</td>'
         + '<td class="r">' + (M.grossOk ? fmtYuan(M.monthRevenue) : '—') + '</td>'
         + '<td class="r">' + (M.grossOk ? fmtYuan(M.monthCost) : '—') + '</td>'
+        + '<td class="r ' + (M.freightOk && M.freightNet < 0 ? 'income' : 'expense') + '">'
+        + (M.freightOk ? fmtYuan(M.freightNet) : '—') + '</td>'
         + '<td class="r ' + (M.monthGross != null && M.monthGross < 0 ? 'expense' : 'income') + '">'
         + (M.grossOk ? fmtYuan(M.monthGross) : '—') + '</td></tr>';
     }
   } else if (key === 'refund') {
-    head = '<tr><th>店铺</th><th class="r">待退货金额</th><th class="r">单数</th></tr>';
+    head = '<tr><th>店铺</th><th class="r">在途退货退款</th><th class="r">单数</th></tr>';
     for (const r of rows) {
       body += '<tr><td>' + esc(r.mallName) + '</td>'
         + '<td class="r expense">' + (r.refundCount ? fmtYuan(r.refund) : '—') + '</td>'
@@ -1872,8 +1986,24 @@ function metricTableHtml(key, src) {
     }
     if (M) {
       body += '<tr class="metric-total"><td>合计</td>'
-        + '<td class="r">' + (M.pendingRefundCount ? fmtYuan(M.pendingRefund) : '—') + '</td>'
+        + '<td class="r expense">' + (M.pendingRefundCount ? fmtYuan(M.pendingRefund) : '—') + '</td>'
         + '<td class="r">' + (M.pendingRefundCount ? M.pendingRefundCount + ' 单' : '—') + '</td></tr>';
+    }
+  } else if (key === 'freight') {
+    head = '<tr><th>店铺</th><th class="r">服务费</th><th class="r">已获补偿</th><th class="r">净额</th></tr>';
+    for (const r of rows) {
+      body += '<tr><td>' + esc(r.mallName) + '</td>'
+        + '<td class="r expense">' + (r.freightOk ? fmtYuan(r.freightService) : '—') + '</td>'
+        + '<td class="r income">' + (r.freightOk ? fmtYuan(r.freightComp) : '—') + '</td>'
+        + '<td class="r ' + (r.freightOk && r.freightNet < 0 ? 'income' : 'expense') + '">'
+        + (r.freightOk ? fmtYuan(r.freightNet) : '—') + '</td></tr>';
+    }
+    if (M) {
+      body += '<tr class="metric-total"><td>合计</td>'
+        + '<td class="r expense">' + (M.freightOk ? fmtYuan(M.freightService) : '—') + '</td>'
+        + '<td class="r income">' + (M.freightOk ? fmtYuan(M.freightComp) : '—') + '</td>'
+        + '<td class="r ' + (M.freightOk && M.freightNet < 0 ? 'income' : 'expense') + '">'
+        + (M.freightOk ? fmtYuan(M.freightNet) : '—') + '</td></tr>';
     }
   }
 
@@ -1886,34 +2016,44 @@ function metricPanelParts(key, src) {
   if (!M) {
     return {
       formula: '还没有资金数据。先采集一次，再点开看每个店的明细。',
-      body: '<div class="metric-empty">点右上「采集全部店铺」拉取资金数据。</div>',
+      body: '<div class="metric-empty">点右上「刷新数据」拉取资金数据。</div>',
       hint: '',
     };
   }
   const cur = src.cur || '';
   if (key === 'pending') {
     return {
-      formula: '未结算 = 状态同时含「<b>已发货</b>」「<b>待收货</b>」的订单实付合计。'
-        + '当前 <b>' + M.pendingOrders + '</b> 单，合计 <b>¥' + fmtYuan(M.pending) + '</b>。'
-        + '已确认收货的单平台已结算、钱进可提现余额，<b>不再算未结算</b>。',
+      formula: '未结算 = 待到账 <b>¥' + fmtYuan(M.arriving) + '</b> − 在途退货退款(可抵扣) <b>¥' + fmtYuan(M.pendingRefundOffset) + '</b>'
+        + ' = <b>¥' + fmtYuan(M.pending) + '</b>。待到账含已付款未确认收货的订单实付 + 平台优惠券；'
+        + '只抵扣本来就在待到账里的在途退款，已收货订单的退款不再重复扣。',
       body: metricTableHtml(key, src),
-      hint: '含「退款」「取消」的单不计。',
+      hint: '含「退款成功」「取消」的单不计入待到账；「已收货」平台已结算，也不计。',
     };
   }
   if (key === 'gross') {
     return {
-      formula: cur + ' 月毛利 = 本月实收 <b>¥' + fmtYuan(M.monthRevenue) + '</b> − 拿货成本 <b>¥' + fmtYuan(M.monthCost) + '</b>'
+      formula: cur + ' 月净毛利 = 实收 <b>¥' + fmtYuan(M.monthRevenue) + '</b> − 拿货成本 <b>¥' + fmtYuan(M.monthCost) + '</b>'
+        + (M.freightOk ? (' − 运费补偿净额 <b>¥' + fmtYuan(M.freightNet) + '</b>') : '（运费补偿未采集）')
         + ' = <b>¥' + fmtYuan(M.monthGross) + '</b>。实收取「买家实付」；成本按商品单位成本 × 件数。',
       body: metricTableHtml(key, src),
-      hint: '退款 / 取消 / 退货的单不计入；实收未扣平台服务费。',
+      hint: '退款 / 取消 / 退货的单不计入；运费补偿 = 服务费 − 已获补偿。',
     };
   }
   if (key === 'refund') {
     return {
-      formula: '待退货 = 在途退货退款的订单实付合计：<b>' + M.pendingRefundCount + '</b> 单 / <b>¥' + fmtYuan(M.pendingRefund) + '</b>。'
-        + '这些单已从实收和毛利里剔除，货退回前钱还没退给买家。',
+      formula: '在途退货退款 = 售后类型含「退货」且仍在途的退款金额：<b>' + M.pendingRefundCount + '</b> 单 / <b>¥' + fmtYuan(M.pendingRefund) + '</b>。'
+        + '这些单中已包含在待到账里的部分才会抵扣未结算；已收货订单的退款动的是已结算余额。已完成退款、驳回、撤销、换货不算。',
       body: metricTableHtml(key, src),
-      hint: '判据：售后类型含「退货」且订单状态还不是「退款成功」。',
+      hint: '判据：afterSalesStatus 10/11（待寄货/待商家收货），兼容 3/4/7/8/31；只有已包含在待到账里的部分才抵扣未结算。',
+    };
+  }
+  if (key === 'freight') {
+    return {
+      formula: '运费补偿净额 = 消费者体验提升计划服务费 <b>¥' + fmtYuan(M.freightService) + '</b>'
+        + ' − 已获运费补偿 <b>¥' + fmtYuan(M.freightComp) + '</b>'
+        + ' = <b>¥' + fmtYuan(M.freightNet) + '</b>。服务费按订单发货收取，补偿是平台已补贴给商家的运费。',
+      body: metricTableHtml(key, src),
+      hint: '数据来自 mms「消费者体验 → 运费补偿记录 / 收费记录」，最近 6 个月。',
     };
   }
   return {
@@ -2023,16 +2163,18 @@ function closeMetric(instant) {
 }
 
 function initMetricCards() {
-  const cards = $$('#pane-finance .fin-card[data-metric]');
+  const cards = $$('#pane-finance .fx-kpi[data-metric]');
   for (const card of cards) {
     card.setAttribute('aria-expanded', 'false');
     card.addEventListener('click', () => openMetric(card.dataset.metric, card));
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        openMetric(card.dataset.metric, card);
-      }
-    });
+    if (card.tagName !== 'BUTTON') {
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openMetric(card.dataset.metric, card);
+        }
+      });
+    }
   }
   const veil = $('#metricVeil');
   if (veil) veil.addEventListener('click', () => closeMetric());
@@ -2045,24 +2187,15 @@ function initMetricCards() {
 }
 initMetricCards();
 
-// 四张指标卡可以整体收起：把屏幕让给下面的表格。状态记在 localStorage。
-const FIN_HIDE_KEY = 'pdd.hideFinCards';
-let finCardsHidden = false;
-try { finCardsHidden = localStorage.getItem(FIN_HIDE_KEY) === '1'; } catch (_) { /* ignore */ }
-function applyFinCardsHidden(hidden) {
-  const cards = document.querySelector('#pane-finance .fin-cards');
-  if (cards) cards.classList.toggle('collapsed', hidden);
-  const btn = $('#btnFinHide');
-  if (btn) {
-    btn.textContent = hidden ? '显示指标' : '隐藏指标';
-    btn.setAttribute('aria-pressed', hidden ? 'true' : 'false');
-  }
-}
-applyFinCardsHidden(finCardsHidden);
-$('#btnFinHide') && $('#btnFinHide').addEventListener('click', () => {
-  finCardsHidden = !finCardsHidden;
-  applyFinCardsHidden(finCardsHidden);
-  try { localStorage.setItem(FIN_HIDE_KEY, finCardsHidden ? '1' : '0'); } catch (_) { /* ignore */ }
+// 资金页折叠区：用 grid 0fr→1fr 做高度动画，比原生 details 更顺
+$$('#pane-finance .fx-fold-head').forEach((head) => {
+  head.addEventListener('click', () => {
+    const fold = head.closest('.fx-fold');
+    if (!fold) return;
+    const open = !fold.classList.contains('open');
+    fold.classList.toggle('open', open);
+    head.setAttribute('aria-expanded', String(open));
+  });
 });
 
 
@@ -2098,7 +2231,7 @@ async function loadFinanceLast() {
     const at = (r.index && r.index.lastCollectedAt) || r.data.collectedAt;
     const dd = (r.index && r.index.dataDate) || null;
     const dm = (r.index && r.index.dataMonth) || r.data.month || null;
-    $('#finSub').textContent = '上次采集 ' + financeStamp(at) +
+    $('#finSub').textContent = '上次更新 ' + financeStamp(at) +
       ' ｜ 数据' + (dd ? ('截至 ' + dd) : (dm ? ('月份 ' + dm) : '—'));
     renderFinance(r.data);
   } catch (_) { /* ignore */ }
@@ -2111,7 +2244,7 @@ async function loadFinanceOrderLast() {
     if (r && r.ok && r.data) {
       state.orderData = r.data;
       renderOrderContribution(r.data);
-      // 顶部「本月毛利 / 待退货金额」也算自订单，订单到位后要把卡片重画一次
+      // 顶部「未结算 / 本月净毛利 / 在途退货退款」也算自订单，订单到位后要把卡片重画一次
       if (state.finance) renderFinance(state.finance);
     }
   } catch (_) { /* ignore */ }
@@ -2124,6 +2257,8 @@ async function loadFinanceProductCosts() {
     if (r && r.ok) {
       state.productCosts = r.items || [];
       if (state.orderData) renderOrderContribution(state.orderData);
+      // 成本变了，顶部「本月净毛利」也要立刻跟着跳，不能只刷商品表
+      if (state.finance) renderFinance(state.finance);
     }
   } catch (_) { /* ignore */ }
 }
@@ -2238,7 +2373,7 @@ function findCostUnit(name, map) {
 }
 
 /**
- * 订单归类。商品贡献表、顶部「本月毛利」「待退货金额」必须用同一套判断，
+ * 订单归类。商品贡献表、顶部「未结算」「在途退货退款」必须用同一套判断，
  * 否则卡片和表里的数会对不上。改这里等于同时改三处口径。
  */
 function classifyOrder(o, asMap) {
@@ -2268,6 +2403,29 @@ function buildAfterSaleIndex(data) {
     }
   }
   return asMap;
+}
+
+/** orderSn -> 消费者体验计划服务费 / 已获补偿（分） */
+function buildFreightIndex(finance) {
+  const map = new Map();
+  for (const s of ((finance && finance.stores) || [])) {
+    const months = (s.freight && s.freight.months) || {};
+    for (const m of Object.values(months)) {
+      for (const f of (m.fees || [])) {
+        if (!f || !f.orderSn) continue;
+        const cur = map.get(f.orderSn) || { service: 0, comp: 0 };
+        cur.service += Number(f.serviceFee) || 0;
+        map.set(f.orderSn, cur);
+      }
+      for (const c of (m.comps || [])) {
+        if (!c || !c.orderSn) continue;
+        const cur = map.get(c.orderSn) || { service: 0, comp: 0 };
+        cur.comp += Number(c.compensation) || 0;
+        map.set(c.orderSn, cur);
+      }
+    }
+  }
+  return map;
 }
 
 /**
@@ -2374,16 +2532,18 @@ function renderOrderContribution(data) {
       asMap.get(a.orderSn).push(a);
     }
   }
+  const freightMap = buildFreightIndex(state.finance);
   const groups = new Map();
   for (const s of (data.stores || [])) {
     for (const o of (s.orders || [])) {
       const key = s.mallId + '|' + (o.goodsId || o.goodsName);
       if (!groups.has(key)) groups.set(key, {
-        mallName: s.mallName, goodsId: o.goodsId, name: o.goodsName || '(未命名商品)',
+        mallId: s.mallId, mallName: s.mallName, goodsId: o.goodsId, name: o.goodsName || '(未命名商品)',
         orders: 0, qty: 0, costQty: 0, lossQty: 0, revenue: 0, afterSale: 0, lastSaleAt: 0,
         totalQty: 0, totalOrders: 0,
         billValidOrders: 0, nonBillRevenue: 0,
         refundedOrders: 0, pendingReturn: 0, cancelledCount: 0, excludedOrders: 0, returnCount: 0, onlyRefundCount: 0, exchangeCount: 0, refundAmount: 0, pendingRefundAmount: 0, returnEvents: 0,
+        freightService: 0, freightComp: 0,
       });
       const g = groups.get(key);
       const f = classifyOrder(o, asMap);
@@ -2395,6 +2555,11 @@ function renderOrderContribution(data) {
       if (f.refunded) g.refundedOrders += 1;
       if (f.cancelled) g.cancelledCount += 1;
       if (f.pendingReturn) g.pendingReturn += 1;
+      const fz = freightMap.get(o.orderSn);
+      if (fz) {
+        g.freightService += Number(fz.service) || 0;
+        g.freightComp += Number(fz.comp) || 0;
+      }
       // 退货事件：一单只记一次（退款/在途退货/仅退款 可能同时命中多个标记，不能相加）
       if (f.refunded || f.isReturn || f.isOnly) g.returnEvents += 1;
       // 总销量/总成交单：剔除取消单（未成交），退款单仍算进总销量，用来算退货率
@@ -2446,6 +2611,8 @@ function renderOrderContribution(data) {
   let orderCount = 0;
   let totalRevenue = 0;
   let platformFeeTotal = 0;
+  let freightServiceSum = 0;
+  let freightCompSum = 0;
   const fs = state.feeSettings || {};
   const platformRate = Number(fs.platformRate) || 0;
   for (const s of (data.stores || [])) {
@@ -2453,6 +2620,8 @@ function renderOrderContribution(data) {
       orderCount += 1;
       totalRevenue += Number(o.orderAmount) || 0;
       platformFeeTotal += Math.round((Number(o.orderAmount) || 0) * platformRate);
+      const fz = freightMap.get(o.orderSn);
+      if (fz) { freightServiceSum += Number(fz.service) || 0; freightCompSum += Number(fz.comp) || 0; }
     }
   }
   // 账单日期内的订单数与实收（含退款单，因为费用是下单时收的）
@@ -2478,7 +2647,8 @@ function renderOrderContribution(data) {
   const avgPromo = Number(fs.promotionPerOrder) || 0;
   const avgShip = Number(fs.shippingPerOrder) || 0;
   const avgPack = Number(fs.packagingPerOrder) || 0;
-  const avgFee = orderCount ? avgPlatform + avgPromo + avgShip + avgPack : null;
+  const avgFreightNet = orderCount ? Math.round((freightServiceSum - freightCompSum) / orderCount) : 0;
+  const avgFee = orderCount ? avgPlatform + avgPromo + avgShip + avgPack + avgFreightNet : null;
   if ($('#feePlatform')) $('#feePlatform').value = (platformRate * 100).toFixed(2);
   if ($('#feePromo')) $('#feePromo').value = (avgPromo / 100).toFixed(2);
   if ($('#feeShip')) $('#feeShip').value = (avgShip / 100).toFixed(2);
@@ -2490,7 +2660,8 @@ function renderOrderContribution(data) {
     ? ' 估'
     : (billOrderCount >= orderCount ? ' 账单' : ' 账单 ' + billDays + ' 天 + 其余按费率估');
   if ($('#feeDetail')) $('#feeDetail').textContent = orderCount
-    ? ('平台 ' + fmtYuan(avgPlatform) + feeBasis + ' · 推广 ' + fmtYuan(avgPromo) + ' · 快递 ' + fmtYuan(avgShip) + ' · 包装 ' + fmtYuan(avgPack))
+    ? ('平台 ' + fmtYuan(avgPlatform) + feeBasis + ' · 推广 ' + fmtYuan(avgPromo) + ' · 快递 ' + fmtYuan(avgShip) + ' · 包装 ' + fmtYuan(avgPack)
+      + ' · 运费补偿 均 ' + fmtYuan(avgFreightNet))
     : '';
 
   const rows = [...groups.values()].map((g) => {
@@ -2504,7 +2675,8 @@ function renderOrderContribution(data) {
       ? avgBillFee * g.billValidOrders + Math.round(g.nonBillRevenue * platformRate)
       : Math.round(g.revenue * platformRate);
     const fixedFees = (avgPromo + avgShip + avgPack) * validOrders;
-    const net = gross == null ? null : gross - platformFee - fixedFees;
+    const freightNet = (Number(g.freightService) || 0) - (Number(g.freightComp) || 0);
+    const net = gross == null ? null : gross - platformFee - fixedFees - freightNet;
     const margin = cost == null || !g.revenue ? null : gross / g.revenue;
     const loss = unit == null || !g.lossQty ? null : Math.round(unit * g.lossQty);
     // 退货率：退货事件 / 成交单（已剔除取消单）；分子按单去重，不叠加各类标记
@@ -2513,7 +2685,7 @@ function renderOrderContribution(data) {
     return { ...g, unit, cost, gross, net, platformFee, fixedFees, margin, validOrders, loss, returnOrders, returnRate, hasCost: unit != null };
   }).sort((a, b) => b.revenue - a.revenue);
   sec.style.display = 'block';
-  note.textContent = '近 ' + ((data.range && data.range.days) || 90) + ' 天 · 退款订单不计获利 · 单价可直接改'
+  note.textContent = '近 ' + ((data.range && data.range.days) || 90) + ' 天 · 退款订单不计获利 · 单价可直接改 · 运费补偿按订单分摊'
     + (data.truncated ? ' · 已达上限，数据可能不全' : '');
   body.innerHTML = '';
   const otherBody = $('#finOrderOtherBody');
@@ -2522,8 +2694,12 @@ function renderOrderContribution(data) {
     body.innerHTML = '<tr><td colspan="8" style="color:#7d8aa3">没有读到订单</td></tr>';
     return;
   }
-  const activeRows = rows.filter((r) => r.qty > 0 && r.revenue > 0 && r.lastSaleAt && (Date.now() / 1000 - r.lastSaleAt <= 21 * 86400));
-  const otherRows = rows.filter((r) => !activeRows.includes(r));
+  const activeRowsAll = rows.filter((r) => r.qty > 0 && r.revenue > 0 && r.lastSaleAt && (Date.now() / 1000 - r.lastSaleAt <= 21 * 86400));
+  const otherRowsAll = rows.filter((r) => !activeRowsAll.includes(r));
+  const activeRows = finMallFilter
+    ? activeRowsAll.filter((r) => String(r.mallId) === String(finMallFilter))
+    : activeRowsAll;
+  const otherRows = finMallFilter ? [] : otherRowsAll;
   const appendRow = (target, r, i) => {
     const tr = document.createElement('tr');
     tr.style.setProperty('--i', String(Math.min(i == null ? 0 : i, 7)));   // 7×40ms=280ms，封顶 300ms
@@ -2541,25 +2717,28 @@ function renderOrderContribution(data) {
           (r.goodsId ? '<span class="order-id">' + esc(r.goodsId) + idCopyBtn(r.goodsId) + '</span>' : '') +
         '</div></div></td>' +
       '<td class="fin-store" title="' + esc(r.mallName) + '">' + esc(r.mallName) + '</td>' +
-      '<td class="r">' + r.qty + '<span class="fin-sub-in">/' + r.totalQty + '</span></td>' +
-      '<td class="r' + rateCls + '" title="' + esc(rateTitle) + '">' +
-        (r.returnRate == null ? '—' : (r.returnRate * 100).toFixed(1) + '%') +
-        '<span class="fin-sub-in">' + r.returnOrders + '/' + r.totalOrders + '</span></td>' +
-      '<td class="r income">' + fmtYuan(r.revenue) +
-        (r.refundAmount
-          ? '<div class="fin-sub">−' + fmtYuan(r.refundAmount) + '</div>'
-          : '') + '</td>' +
-      '<td class="r cost-cell">' +
-        '<span class="cost-inline-wrap"><input class="cost-inline" type="number" min="0" step="0.01" ' +
-          'data-goods-id="' + esc(r.goodsId || '') + '" data-name="' + esc(r.name) + '" ' +
-          'value="' + (r.unit == null ? '' : (r.unit / 100).toFixed(2)) + '" placeholder="单价" /></span>' +
-        '<div class="cost-total ' + (r.hasCost ? '' : 'muted') + '">' + (r.hasCost ? fmtYuan(r.cost) : '未填') +
-          (r.loss != null ? ' <span class="expense">货损 ' + fmtYuan(r.loss) + '</span>' : '') + '</div>' +
-      '</td>' +
-      '<td class="r ' + (r.gross != null && r.gross < 0 ? 'expense' : 'income') + '">' +
-        (r.gross == null ? '—' : fmtYuan(r.gross)) +
-        (r.margin == null ? '' : '<span class="fin-sub-in">' + (r.margin * 100).toFixed(1) + '%</span>') + '</td>' +
-      '<td class="r ' + (r.net != null && r.net < 0 ? 'expense' : 'income') + '">' + (r.net == null ? '—' : fmtYuan(r.net)) + '</td>';
+      '<td class="r"><div class="fin-num"><span class="v">' + r.qty + '</span>'
+        + '<span class="s">/ ' + r.totalQty + ' 件</span></div></td>' +
+      '<td class="r' + rateCls + '" title="' + esc(rateTitle) + '"><div class="fin-num">'
+        + '<span class="v">' + (r.returnRate == null ? '—' : (r.returnRate * 100).toFixed(1) + '%') + '</span>'
+        + '<span class="s">' + r.returnOrders + '/' + r.totalOrders + '</span></div></td>' +
+      '<td class="r income"><div class="fin-num">'
+        + '<span class="v">' + fmtYuan(r.revenue) + '</span>'
+        + '<span class="s' + (r.refundAmount ? ' loss' : '') + '">'
+        + (r.refundAmount ? '退款 ' + fmtYuan(r.refundAmount) + ' 未计' : ' ') + '</span></div></td>' +
+      '<td class="r cost-cell"><div class="fin-num">'
+        + '<span class="v"><span class="cost-inline-wrap"><input class="cost-inline" type="number" min="0" step="0.01" '
+        + 'data-goods-id="' + esc(r.goodsId || '') + '" data-name="' + esc(r.name) + '" '
+        + 'value="' + (r.unit == null ? '' : (r.unit / 100).toFixed(2)) + '" placeholder="单价" /></span></span>'
+        + '<span class="s ' + (r.hasCost ? '' : 'muted') + '">'
+        + (r.hasCost ? '合计 ' + fmtYuan(r.cost) : '未填')
+        + (r.loss != null ? ' · 损 ' + fmtYuan(r.loss) : '') + '</span></div></td>' +
+      '<td class="r ' + (r.gross != null && r.gross < 0 ? 'expense' : 'income') + '"><div class="fin-num">'
+        + '<span class="v">' + (r.gross == null ? '—' : fmtYuan(r.gross)) + '</span>'
+        + '<span class="s">' + (r.margin == null ? ' ' : '毛利率 ' + (r.margin * 100).toFixed(1) + '%') + '</span></div></td>' +
+      '<td class="r ' + (r.net != null && r.net < 0 ? 'expense' : 'income') + '"><div class="fin-num">'
+        + '<span class="v">' + (r.net == null ? '—' : fmtYuan(r.net)) + '</span>'
+        + '<span class="s">净额</span></div></td>';
     target.appendChild(tr);
   };
   activeRows.forEach((r, i) => appendRow(body, r, i));
@@ -3165,26 +3344,34 @@ async function openAftersaleWorkbench() {
 }
 
 let orderBusy = false;
-async function collectOrderContribution() {
-  if (orderBusy) { logWarn('正在读取订单，请稍候'); return; }
+async function collectOrderContribution(opts) {
+  const o = opts || {};
+  if (orderBusy) {
+    if (!o.silent) logWarn('正在读取订单，请稍候');
+    return null;
+  }
   orderBusy = true;
-  const btn = $('#btnFinOrders');
-  const old = btn.textContent;
-  btn.disabled = true; btn.textContent = '读取订单中…';
-  logInfo('开始读取近90天订单 ...');
+  if (!o.silent) logInfo('开始读取近90天订单 ...');
   try {
     const r = await window.pdd.financeOrders({ days: 90, maxPages: 20 });
-    if (!r || !r.ok) { logErr('订单读取失败：' + ((r && r.error) || '未知')); return; }
+    if (!r || !r.ok) {
+      if (!o.silent) logErr('订单读取失败：' + ((r && r.error) || '未知'));
+      return null;
+    }
     state.orderData = r;
     renderOrderContribution(r);
+    // 订单变了，顶部「未结算 / 净毛利 / 在途退货」要一起重算
+    if (state.finance) renderFinance(state.finance);
     await loadReturns();
     const n = (r.stores || []).reduce((a, s) => a + (s.orders || []).length, 0);
-    logOk('订单读取完成：' + n + ' 条');
+    if (!o.silent) logOk('订单读取完成：' + n + ' 条');
     (r.stores || []).filter((s) => s.error).forEach((s) => logWarn(s.mallName + '：' + s.error));
+    return r;
   } catch (e) {
-    logErr('订单读取异常：' + (e && e.message ? e.message : e));
+    if (!o.silent) logErr('订单读取异常：' + (e && e.message ? e.message : e));
+    return null;
   } finally {
-    orderBusy = false; btn.disabled = false; btn.textContent = old;
+    orderBusy = false;
   }
 }
 
@@ -3234,38 +3421,44 @@ if (window.pdd && window.pdd.onFinanceProgress) {
 }
 
 async function collectFinance() {
-  if (financeBusy) { logWarn('正在采集，请稍候'); return; }
+  if (financeBusy) { logWarn('正在刷新，请稍候'); return; }
   financeBusy = true;
   const btn = $('#btnFinCollect');
   const old = btn.textContent;
+  const hadData = !!state.finance;
   btn.disabled = true;
-  btn.textContent = '采集中…';
-  $('#finSub').textContent = '正在逐个店铺读取资金数据，请勿切换页签…';
+  btn.textContent = '刷新中…';
+  if (!hadData) $('#finSub').textContent = '正在读取资金数据…';
+  else $('#finSub').textContent = '正在后台刷新，旧数据保留…';
   setRing(0, (state.malls || []).length);
-  showSkeleton(true);
-  logInfo('开始采集资金数据（含日汇总/明细） ...');
+  if (!hadData) showSkeleton(true);
+  logInfo('开始刷新资金数据（资金汇总 + 订单 + 运费补偿） ...');
   try {
-    const r = await window.pdd.financeCollect({ withDetail: true, withDaily: true, maxPages: 20 });
+    const r = await window.pdd.financeCollect({ withDetail: false, withDaily: false, maxPages: 20 });
     if (r && r.ok) {
       state.finance = r;
       state.financeLastAt = Date.now();
       renderFinance(r);
+      showSkeleton(false);
+      // 一次采集把订单也带回来：不再需要用户再点「商品贡献」
+      await collectOrderContribution({ silent: true });
       const okN = r.stores.filter((s) => !s.error).length;
       const at = (r.snapshot && r.snapshot.lastCollectedAt) || r.at;
       const dd = (r.snapshot && r.snapshot.dataDate) || null;
       const dm = (r.snapshot && r.snapshot.dataMonth) || r.month || null;
-      $('#finSub').textContent = '采集于 ' + financeStamp(at) +
+      $('#finSub').textContent = '更新于 ' + financeStamp(at) +
         (dd ? (' ｜ 数据截至 ' + dd) : (dm ? (' ｜ 数据月份 ' + dm) : '')) +
         ' ｜ ' + okN + '/' + r.stores.length + ' 个店铺成功';
-      logOk('资金数据采集完成：' + okN + '/' + r.stores.length + ' 个店铺');
+      logOk('资金数据刷新完成：' + okN + '/' + r.stores.length + ' 个店铺');
       r.stores.filter((s) => s.error).forEach((s) => logWarn(s.mallName + '：' + s.error));
+      r.stores.filter((s) => s.freightError).forEach((s) => logWarn(s.mallName + '：运费补偿 ' + s.freightError));
     } else {
-      logErr('采集失败：' + ((r && r.error) || '未知'));
-      $('#finSub').textContent = '采集失败';
+      logErr('刷新失败：' + ((r && r.error) || '未知'));
+      $('#finSub').textContent = '刷新失败';
     }
   } catch (e) {
-    logErr('采集异常：' + (e && e.message ? e.message : e));
-    $('#finSub').textContent = '采集异常';
+    logErr('刷新异常：' + (e && e.message ? e.message : e));
+    $('#finSub').textContent = '刷新异常';
   } finally {
     financeBusy = false;
     btn.disabled = false;
@@ -3278,22 +3471,6 @@ async function collectFinance() {
     window._ringHoldTimer = setTimeout(() => setRing(0, 0), 600);
   }
 }
-
-const FINANCE_AUTO_MS = 24 * 60 * 60 * 1000;
-let financeAutoAttemptAt = 0;
-
-async function maybeAutoCollectFinance() {
-  if (financeBusy) return;
-  if (!state.financeLastAt) return;
-  const age = Date.now() - state.financeLastAt;
-  if (age < FINANCE_AUTO_MS) return;
-  if (Date.now() - financeAutoAttemptAt < 10 * 60 * 1000) return;
-  financeAutoAttemptAt = Date.now();
-  logInfo('资金数据已超过 24 小时，自动刷新一次...');
-  await collectFinance();
-}
-
-setInterval(maybeAutoCollectFinance, 30 * 60 * 1000);
 
 $('#btnFinCollect') && $('#btnFinCollect').addEventListener('click', () => collectFinance());
 
@@ -3396,7 +3573,6 @@ $('#finReturnBody') && $('#finReturnBody').addEventListener('click', async (e) =
   }
 });
 
-$('#btnFinOrders') && $('#btnFinOrders').addEventListener('click', () => collectOrderContribution());
 $('#btnReturnRefresh') && $('#btnReturnRefresh').addEventListener('click', () => refreshReturns());
   // 顶栏音符：开关悬浮胶囊播放器
   $('#btnMusic') && $('#btnMusic').addEventListener('click', () => {
@@ -3501,6 +3677,13 @@ $('#btnReturnTrace') && $('#btnReturnTrace').addEventListener('click', async () 
 $('#finOrderMore') && $('#finOrderMore').addEventListener('click', () => {
   state.orderShowAll = !state.orderShowAll;
   if (state.orderData) renderOrderContribution(state.orderData);
+});
+$('#finOrderBody') && $('#finOrderBody').addEventListener('keydown', (e) => {
+  const input = e.target;
+  if (e.key === 'Enter' && input && input.classList && input.classList.contains('cost-inline')) {
+    e.preventDefault();
+    input.blur();
+  }
 });
 $('#finOrderBody') && $('#finOrderBody').addEventListener('change', async (e) => {
   const input = e.target;

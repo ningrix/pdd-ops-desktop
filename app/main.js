@@ -2110,6 +2110,7 @@ ipcMain.handle('bill:openFolder', () => {
 // ---------------------------------------------------------------- 资金复盘
 const cashierOps = require('./lib/cashier');
 const ordersOps = require('./lib/orders');
+const freightOps = require('./lib/freight');
 const aftersaleDetail = require('./lib/aftersale-detail');
 const financeCore = require('./lib/finance-core');
 
@@ -2201,8 +2202,37 @@ async function gotoCashierBills(wc) {
   }, 50000);
 }
 
+/** 消费者体验提升计划 · 运费补偿页面 */
+async function gotoFreight(wc) {
+  return withPlatform('gotoFreight', async () => {
+    try { await wc.loadURL(freightOps.FREIGHT_URL); } catch (_) { /* 跳转中断是常态 */ }
+    for (let i = 0; i < 30; i++) {
+      await sleep(500);
+      let u = '';
+      try { u = wc.getURL() || ''; } catch (_) {}
+      if (u.indexOf('/freight/return_freight') >= 0) return { ok: true, url: u };
+    }
+    return { ok: false };
+  }, 30000);
+}
+
+async function waitForFreightApi(wc, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const ok = await Promise.race([
+        wc.executeJavaScript('!!(window.__mms && window.__mms.fetch && typeof window.__mms.fetch.sync === "function")', true),
+        sleep(1000).then(() => false),
+      ]);
+      if (ok) return true;
+    } catch (_) { /* ignore */ }
+    await sleep(300);
+  }
+  return false;
+}
+
 ipcMain.handle('finance:collect', async (_e, opts) => {
-  const o = Object.assign({ withDetail: false, withDaily: false, maxPages: 20, mallId: null }, opts || {});
+  const o = Object.assign({ withDetail: false, withDaily: false, withFreight: true, maxPages: 20, mallId: null }, opts || {});
   const list = Array.from(malls.values()).filter((m) => !o.mallId || m.id === o.mallId);
   if (!list.length) return { ok: false, error: '还没有店铺' };
 
@@ -2301,6 +2331,24 @@ ipcMain.handle('finance:collect', async (_e, opts) => {
           }
           item.days = Object.keys(byDay).sort().map(k => byDay[k]);
         }
+        }
+      }
+
+      // ⑤ 消费者体验提升计划：服务费支出 + 已获运费补偿（近 6 个月）
+      if (o.withFreight !== false) {
+        try {
+          const gf = await gotoFreight(wc);
+          if (!gf.ok) {
+            item.freightError = '打不开消费者体验页';
+          } else if (!(await waitForFreightApi(wc, 12000))) {
+            item.freightError = '运费补偿接口未就绪';
+          } else {
+            const fr = await runInWebContents(wc, freightOps.collectJs(6), 60000);
+            if (fr && fr.ok) item.freight = fr;
+            else item.freightError = (fr && fr.error) || '运费补偿读取失败';
+          }
+        } catch (e) {
+          item.freightError = '运费补偿读取异常：' + String((e && e.message) || e);
         }
       }
     } catch (e) {
